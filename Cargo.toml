@@ -1,0 +1,55 @@
+[package]
+name = "mypad"
+version = "0.3.0"
+edition = "2021"
+description = "Lightweight text / Markdown scratchpad for Windows"
+build = "build.rs"
+
+[[bin]]
+name = "mypad"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1.11"
+encoding_rs = "0.8"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-manifest = "1.4"
+
+[dev-dependencies.windows-sys]
+version = "0.59"
+features = ["Win32_Storage_Xps"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
