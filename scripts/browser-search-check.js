@@ -1,0 +1,33 @@
+async (page) => {
+  const checks = [];
+  const assert = (value, name) => { if (!value) throw new Error(name); checks.push(name); };
+  await page.goto('http://127.0.0.1:1420');
+  const editor = page.getByRole('textbox', { name: '文本编辑区' });
+  await page.getByRole('button', { name: '新建标签', exact: true }).click();
+  await editor.fill('alpha beta alpha\n中文😀');
+  await page.keyboard.press('Control+f');
+  await page.getByRole('textbox', { name: '查找内容' }).fill('alpha');
+  await page.waitForFunction(() => document.querySelector('#search-count').textContent === '2 处匹配');
+  assert(await page.locator('.search-highlight').count() === 2, 'all literal matches highlighted');
+  await page.keyboard.press('F3');
+  await page.waitForFunction(() => document.querySelector('#search-count').textContent.startsWith('1 /'));
+  await page.keyboard.press('F3');
+  await page.waitForFunction(() => document.querySelector('#search-count').textContent.startsWith('2 /'));
+  checks.push('next match advances even after caret metadata changes');
+  await page.keyboard.press('Escape');
+  await editor.fill('a'.repeat(50000) + '!');
+  await page.keyboard.press('Control+f');
+  await page.getByRole('combobox', { name: '查找模式' }).selectOption('regex');
+  await page.getByRole('textbox', { name: '查找内容' }).fill('(a+)+$');
+  await page.waitForFunction(() => document.querySelector('#search-count').textContent.includes('搜索超时'), { timeout: 10000 });
+  await page.keyboard.press('Escape');
+  await editor.fill('仍然可以编辑中文😀');
+  assert((await editor.innerText()).includes('仍然可以编辑'), 'pathological regex times out without blocking editing');
+  await page.waitForFunction(() => document.querySelector('#save-status')?.textContent === '草稿已保留');
+  await editor.focus(); await page.keyboard.press('Control+Home'); await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('#save-status')?.textContent === '草稿已保留');
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('#position')?.textContent?.startsWith('1:2'));
+  checks.push('cursor position survives a reload without editing');
+  return { checks, count: checks.length };
+}

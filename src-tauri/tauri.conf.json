@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MyPad",
+  "version": "0.1.1",
+  "identifier": "local.mypad.editor",
+  "build": { "beforeDevCommand": "npm run dev", "devUrl": "http://127.0.0.1:1420", "beforeBuildCommand": "npm run build", "frontendDist": "../dist" },
+  "app": { "windows": [{ "title": "MyPad", "width": 1100, "height": 760, "minWidth": 640, "minHeight": 420 }], "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src ipc: http://ipc.localhost; worker-src 'self' blob:" } },
+  "bundle": { "active": true, "targets": ["nsis"], "useLocalToolsDir": true, "shortDescription": "Local text and Markdown scratchpad", "category": "Productivity", "windows": { "webviewInstallMode": { "type": "downloadBootstrapper" } } }
+}

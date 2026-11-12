@@ -1,0 +1,55 @@
+async (page) => {
+  const checks = [];
+  const prefix = `scratch-${Date.now()}`;
+  const assert = (value, name) => { if (!value) throw new Error(name); checks.push(name); };
+  const editor = page.getByRole('textbox', { name: '文本编辑区' });
+  await page.goto('http://127.0.0.1:1420');
+  await editor.fill('hello hello\n中文😀');
+  await page.waitForFunction(() => document.querySelector('#save-status')?.textContent === '草稿已保留');
+  await page.keyboard.press('Control+h');
+  await page.getByRole('textbox', { name: '查找内容' }).fill('hello');
+  await page.getByRole('textbox', { name: '替换内容' }).fill('world');
+  await page.waitForFunction(() => document.querySelector('#search-count').textContent === '2 处匹配');
+  await page.getByRole('button', { name: '全部替换 · 当前文档', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent?.includes('world world'));
+  assert((await editor.innerText()).includes('world world'), 'replace all updates editor');
+  await editor.focus(); await page.keyboard.press('Control+z');
+  await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent?.includes('hello hello'));
+  assert((await editor.innerText()).includes('中文😀'), 'single undo restores text without corrupting Unicode');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelector('#save-status')?.textContent === '草稿已保留');
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('.cm-content')?.textContent?.includes('hello hello'));
+  assert((await editor.innerText()).includes('中文😀'), 'persisted content survives reload');
+  const countBefore = await page.getByRole('tab').count();
+  for (let i = 0; i < 30; i++) {
+    await page.getByRole('button', { name: '新建标签', exact: true }).click();
+    await editor.fill(`${prefix}-${i}\n中文😀 ${'sample '.repeat(7300)}`);
+  }
+  assert(await page.getByRole('tab').count() === countBefore + 30, '30 drafts created without filename dialogs');
+  await page.waitForFunction(() => document.querySelector('#save-status')?.textContent === '草稿已保留');
+  await page.reload();
+  await page.waitForFunction(n => document.querySelectorAll('[role=tab]').length === n, countBefore + 30);
+  assert((await editor.innerText()).includes(`${prefix}-29`), 'tab order and active draft survive reload');
+  await page.getByRole('button', { name: `关闭 ${prefix}-29` }).click();
+  if (!await page.getByRole('searchbox', { name: '搜索临时文档' }).isVisible()) await page.getByRole('button', { name: '展开临时区' }).click();
+  await page.getByRole('searchbox', { name: '搜索临时文档' }).fill(`${prefix}-29`);
+  await page.locator('.scratch-open').filter({ hasText: `${prefix}-29` }).click();
+  await page.waitForFunction(prefix => document.querySelector('.cm-content')?.textContent?.includes(`${prefix}-29`), prefix);
+  assert((await editor.innerText()).includes(`${prefix}-29`), 'closing draft preserves it in scratch area');
+  await editor.fill('# MyPad\n\n| 项目 | 状态 |\n| --- | --- |\n| 查找替换 | 可用 |\n\n- [ ] 核对\n\n<script>window.BAD=true</script>');
+  await page.getByRole('combobox', { name: '文档模式' }).selectOption('markdown');
+  await page.keyboard.press('Control+Shift+v');
+  await page.locator('#preview h1').waitFor();
+  assert(await page.locator('#preview table').count() === 1, 'Markdown table renders');
+  assert(await page.locator('#preview script').count() === 0, 'Markdown does not execute raw HTML');
+  const before = await editor.innerText();
+  await page.getByRole('combobox', { name: '文档模式' }).selectOption('text');
+  assert(await editor.innerText() === before, 'mode switch preserves original text');
+  await page.screenshot({ path: 'output/playwright/plain-text.png' });
+  await page.getByRole('combobox', { name: '文档模式' }).selectOption('markdown');
+  await page.keyboard.press('Control+Shift+v');
+  await page.locator('#preview h1').waitFor();
+  await page.screenshot({ path: 'output/playwright/markdown-split.png' });
+  return { checks, count: checks.length };
+}

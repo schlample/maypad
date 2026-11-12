@@ -1,0 +1,5 @@
+{
+  "src/search.ts": "88436c43933603687c01d2f5d49f0298439b7ed90c1f01b1f641989bb0eb0ac6",
+  "src/search.worker.ts": "3d4e80b3fb34429b55de24b9627431931bf2abd1ca8ca8bbae7bd059d106e654",
+  "native/assets/search-engine.js": "1eb9a072811e65fbf581fb660ba227f216b562e3780a0395fa8f5dfa6a410999"
+}
