@@ -8,6 +8,7 @@
 //! <data>\trash\<id>\...              deleted drafts
 //! ```
 
+use crate::syntax::Syntax;
 use crate::textio::{atomic_write, Encoding, Eol};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -25,6 +26,8 @@ pub struct TabState {
     pub id: String,
     pub path: Option<PathBuf>,
     pub markdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<Syntax>,
     pub encoding: Encoding,
     pub eol: Eol,
     pub caret: usize,
@@ -32,6 +35,16 @@ pub struct TabState {
     pub first_line: usize,
     /// File-backed tab with unsaved edits stored in backup\<id>.txt.
     pub modified: bool,
+}
+
+impl TabState {
+    pub fn resolved_syntax(&self) -> Syntax {
+        self.syntax.unwrap_or(if self.markdown { Syntax::Markdown } else { Syntax::Plain })
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,6 +57,8 @@ pub struct Session {
     pub recent_files: Vec<PathBuf>,
     pub wrap: bool,
     pub line_numbers: bool,
+    #[serde(default = "default_true")]
+    pub wysiwyg: bool,
     pub zoom: i32,
     /// left, top, right, bottom in screen coordinates
     pub window: Option<[i32; 4]>,
@@ -59,6 +74,7 @@ impl Default for Session {
             recent_files: Vec::new(),
             wrap: true,
             line_numbers: false,
+            wysiwyg: true,
             zoom: 0,
             window: None,
             maximized: false,
@@ -139,7 +155,11 @@ impl Store {
     }
 
     pub fn restore_from_trash(&self, id: &str) -> std::io::Result<()> {
-        fs::rename(self.trash_dir(id), self.draft_dir(id))
+        let dst = self.draft_dir(id);
+        if dst.exists() {
+            fs::remove_dir_all(&dst)?;
+        }
+        fs::rename(self.trash_dir(id), dst)
     }
 
     /// Delete trashed drafts older than `days`.
@@ -310,5 +330,16 @@ mod tests {
         assert!(s.wrap);
         let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.tabs.len(), 1);
+    }
+
+    #[test]
+    fn session_syntax_backward_compatibility() {
+        let s: Session = serde_json::from_str(
+            r#"{"tabs":[{"id":"a","markdown":true},{"id":"b","markdown":false},{"id":"c","markdown":false,"syntax":"json"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.tabs[0].resolved_syntax(), Syntax::Markdown);
+        assert_eq!(s.tabs[1].resolved_syntax(), Syntax::Plain);
+        assert_eq!(s.tabs[2].resolved_syntax(), Syntax::Json);
     }
 }

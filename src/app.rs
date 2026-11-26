@@ -2,8 +2,10 @@
 
 use crate::findbar::FindBar;
 use crate::mdstyle;
+use crate::mdview::MdView;
 use crate::sci::{self, rgb, Sci};
 use crate::store::{title_of, Session, Store, TabState, Writer};
+use crate::syntax::{self, Syntax};
 use crate::textio::{self, Encoding, Eol};
 use crate::ui::UiState;
 use crate::win::{file_mtime, message_box, new_id};
@@ -14,15 +16,16 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SetWindowTextW, HACCEL, IDYES, MB_ICONWARNING, MB_YESNO};
 
 pub const TIMER_PERSIST: usize = 1;
-const PERSIST_DELAY_MS: u32 = 800;
+pub const PERSIST_DELAY_MS: u32 = 800;
 const MAX_OPEN_BYTES: u64 = 256 << 20;
 const MAX_CLOSED: usize = 50;
 const MAX_RECENT: usize = 15;
+const MAX_INLINE_IMG_SCAN_BYTES: usize = 4 << 20;
 
 pub struct Doc {
     pub id: String,
     pub path: Option<PathBuf>,
-    pub markdown: bool,
+    pub syntax: Syntax,
     pub encoding: Encoding,
     pub eol: Eol,
     /// Scintilla document pointer; 0 until the tab is first shown.
@@ -43,6 +46,10 @@ pub struct Doc {
 }
 
 impl Doc {
+    pub fn is_markdown(&self) -> bool {
+        self.syntax == Syntax::Markdown
+    }
+
     fn from_state(t: &TabState) -> Doc {
         let title = match &t.path {
             Some(p) => file_title(p),
@@ -51,7 +58,7 @@ impl Doc {
         Doc {
             id: t.id.clone(),
             path: t.path.clone(),
-            markdown: t.markdown,
+            syntax: t.resolved_syntax(),
             encoding: t.encoding,
             eol: t.eol,
             sci_doc: 0,
@@ -71,7 +78,8 @@ impl Doc {
         TabState {
             id: self.id.clone(),
             path: self.path.clone(),
-            markdown: self.markdown,
+            markdown: self.is_markdown(),
+            syntax: Some(self.syntax),
             encoding: self.encoding,
             eol: self.eol,
             caret: self.caret,
@@ -99,13 +107,6 @@ pub fn file_title(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-pub fn is_markdown_path(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-        Some("md" | "markdown" | "mdown" | "mkd" | "mdx")
-    )
-}
-
 pub struct App {
     pub hwnd: HWND,
     pub hinst: HINSTANCE,
@@ -117,11 +118,17 @@ pub struct App {
     pub session: Session,
     pub find: FindBar,
     pub ui: UiState,
+    pub mdview: MdView,
     pub accel: HACCEL,
     pub menus: crate::commands::Menus,
     /// Programmatic buffer changes in progress: ignore change notifications.
     pub loading: bool,
     pub preview_version: u64,
+    pub preview_files: Vec<PathBuf>,
+    pub prev_caret_line: usize,
+    pub prev_caret_pos: usize,
+    pub prev_anchor: usize,
+    pub cached_regex: Option<(crate::search::Query, regex::bytes::Regex)>,
     pub drafts_menu_ids: Vec<String>,
     pub trash_menu_ids: Vec<String>,
 }
@@ -131,42 +138,113 @@ impl App {
 
     pub fn configure_view(&self) {
         let s = &self.sci;
-        // GDI rendering (Scintilla default, like Notepad++): lower memory than
-        // Direct2D; CJK text is handled by Windows font linking.
+        // GDI + ClearType LCD rendering: low memory footprint with crisp CJK typography.
+        s.call(sci::SCI_USEPOPUP, 0, 0);
         s.call(sci::SCI_SETIMEINTERACTION, sci::SC_IME_INLINE, 0);
+        s.call(sci::SCI_SETFONTQUALITY, sci::SC_EFF_QUALITY_LCD_OPTIMIZED, 0);
         s.call(sci::SCI_SETMODEVENTMASK, (sci::SC_MOD_INSERTTEXT | sci::SC_MOD_DELETETEXT) as usize, 0);
-        s.set_font(sci::STYLE_DEFAULT, "Consolas", 11);
+        s.set_font(sci::STYLE_DEFAULT, "Microsoft YaHei UI", 11);
         s.call(sci::SCI_STYLESETFORE, sci::STYLE_DEFAULT, rgb(0x1f, 0x23, 0x28));
         s.call(sci::SCI_STYLESETBACK, sci::STYLE_DEFAULT, rgb(0xff, 0xff, 0xff));
         s.call(sci::SCI_STYLECLEARALL, 0, 0);
+
+        let ink = rgb(0x1f, 0x23, 0x28);
         let code_back = rgb(0xf3, 0xf5, 0xf7);
-        s.style(mdstyle::H1 as usize, rgb(0x0b, 0x4f, 0x9c), None, true, false);
-        s.call(sci::SCI_STYLESETSIZE, mdstyle::H1 as usize, 14);
-        s.style(mdstyle::H2 as usize, rgb(0x0b, 0x4f, 0x9c), None, true, false);
-        s.call(sci::SCI_STYLESETSIZE, mdstyle::H2 as usize, 13);
-        s.style(mdstyle::H3 as usize, rgb(0x0b, 0x4f, 0x9c), None, true, false);
-        s.style(mdstyle::BOLD as usize, rgb(0x1f, 0x23, 0x28), None, true, false);
-        s.style(mdstyle::ITALIC as usize, rgb(0x1f, 0x23, 0x28), None, false, true);
-        s.style(mdstyle::CODE as usize, rgb(0xb4, 0x23, 0x18), Some(code_back), false, false);
-        s.style(mdstyle::CODEBLOCK as usize, rgb(0x3d, 0x47, 0x52), Some(code_back), false, false);
+        let fence_back = rgb(0xf6, 0xf8, 0xfa);
+
+        // Scintilla uses a uniform line height across all 256 styles (`maxAscent + maxDescent`),
+        // so heading sizes stay close to body 11pt while differentiating via weight, color & bottom rule.
+        s.style(mdstyle::H1 as usize, ink, None, true, false);
+        s.call(sci::SCI_STYLESETSIZE, mdstyle::H1 as usize, 12);
+        s.style(mdstyle::H2 as usize, ink, None, true, false);
+        s.call(sci::SCI_STYLESETSIZE, mdstyle::H2 as usize, 11);
+        s.style(mdstyle::H3 as usize, rgb(0x1f, 0x4e, 0x8c), None, true, false);
+        s.call(sci::SCI_STYLESETSIZE, mdstyle::H3 as usize, 11);
+        s.style(mdstyle::H4 as usize, rgb(0x57, 0x60, 0x6a), None, true, false);
+        s.call(sci::SCI_STYLESETSIZE, mdstyle::H4 as usize, 11);
+
+        s.style(mdstyle::BOLD as usize, ink, None, true, false);
+        s.style(mdstyle::ITALIC as usize, ink, None, false, true);
+        s.style(mdstyle::BOLD_ITALIC as usize, ink, None, true, true);
+
+        s.set_font(mdstyle::CODE as usize, "Consolas", 10);
+        s.style(mdstyle::CODE as usize, rgb(0xcf, 0x22, 0x2e), Some(code_back), false, false);
+
+        s.set_font(mdstyle::CODEBLOCK as usize, "Consolas", 10);
+        s.style(mdstyle::CODEBLOCK as usize, rgb(0x24, 0x29, 0x2f), Some(fence_back), false, false);
         s.call(sci::SCI_STYLESETEOLFILLED, mdstyle::CODEBLOCK as usize, 1);
+
+        s.set_font(mdstyle::CODEFENCE_HIDDEN as usize, "Consolas", 10);
+        s.style(mdstyle::CODEFENCE_HIDDEN as usize, fence_back, Some(fence_back), false, false);
+        s.call(sci::SCI_STYLESETEOLFILLED, mdstyle::CODEFENCE_HIDDEN as usize, 1);
+        s.call(sci::SCI_STYLESETVISIBLE, mdstyle::CODEFENCE_HIDDEN as usize, 0);
+
         s.style(mdstyle::LINK as usize, rgb(0x09, 0x69, 0xda), None, false, false);
+        s.call(sci::SCI_STYLESETUNDERLINE, mdstyle::LINK as usize, 1);
         s.style(mdstyle::URL as usize, rgb(0x6e, 0x77, 0x81), None, false, false);
         s.call(sci::SCI_STYLESETUNDERLINE, mdstyle::URL as usize, 1);
         s.style(mdstyle::IMAGE as usize, rgb(0x82, 0x50, 0xdf), None, false, false);
-        s.style(mdstyle::QUOTE as usize, rgb(0x57, 0x60, 0x6a), None, false, true);
-        s.style(mdstyle::MARKER as usize, rgb(0xcf, 0x22, 0x2e), None, true, false);
+        s.style(mdstyle::QUOTE as usize, rgb(0x57, 0x60, 0x6a), None, false, false);
+        s.style(mdstyle::MARKER as usize, rgb(0x2f, 0x6f, 0xeb), None, true, false);
         s.style(mdstyle::HR as usize, rgb(0x8c, 0x95, 0x9f), None, true, false);
         s.style(mdstyle::STRIKE as usize, rgb(0x8c, 0x95, 0x9f), None, false, false);
+
+        s.style(mdstyle::SYNTAX_HIDDEN as usize, rgb(0x9a, 0xa2, 0xab), None, false, false);
+        s.call(sci::SCI_STYLESETVISIBLE, mdstyle::SYNTAX_HIDDEN as usize, 0);
+        s.style(mdstyle::MARKER_DIM as usize, rgb(0x9a, 0xa2, 0xab), None, false, false);
+        s.set_font(mdstyle::GHOST_MARKER as usize, "Consolas", 10);
+        s.style(mdstyle::GHOST_MARKER as usize, rgb(0xff, 0xff, 0xff), Some(rgb(0xff, 0xff, 0xff)), false, false);
+
+        s.set_font(mdstyle::PLAIN as usize, "Consolas", 11);
+        s.style(mdstyle::PLAIN as usize, ink, None, false, false);
+
+        s.set_font(mdstyle::TABLE as usize, "Consolas", 10);
+        s.style(mdstyle::TABLE as usize, ink, Some(rgb(0xfa, 0xfb, 0xfc)), false, false);
+
+        // Shared semantic token palette for config/code files (IDs 40..49, <= 11pt to preserve compact line height)
+        // and their Markdown fenced-code-block variants (IDs 56..65, Consolas 10pt on fence_back).
+        let token_specs: &[(u8, isize, Option<isize>, bool, bool)] = &[
+            (syntax::TOK_TEXT, ink, None, false, false),
+            (syntax::TOK_COMMENT, rgb(0x6e, 0x77, 0x81), None, false, true),
+            (syntax::TOK_SECTION, rgb(0x05, 0x50, 0xae), None, true, false),
+            (syntax::TOK_KEY, rgb(0x11, 0x63, 0x29), None, false, false),
+            (syntax::TOK_STRING, rgb(0x9a, 0x34, 0x12), None, false, false),
+            (syntax::TOK_NUMBER, rgb(0x09, 0x69, 0xda), None, false, false),
+            (syntax::TOK_KEYWORD, rgb(0x82, 0x50, 0xdf), None, true, false),
+            (syntax::TOK_PUNCT, rgb(0x57, 0x60, 0x6a), None, false, false),
+            (syntax::TOK_VAR, rgb(0xbc, 0x4c, 0x00), None, false, false),
+            (syntax::TOK_ERROR, rgb(0xcf, 0x22, 0x2e), Some(rgb(0xff, 0xeb, 0xe9)), false, false),
+        ];
+        for &(id, fore, back, bold, italic) in token_specs {
+            s.set_font(id as usize, "Consolas", 11);
+            s.style(id as usize, fore, back, bold, italic);
+
+            let fenced_id = (id + syntax::CODE_STYLE_OFFSET) as usize;
+            s.set_font(fenced_id, "Consolas", 10);
+            s.style(fenced_id, fore, Some(back.unwrap_or(fence_back)), bold, italic);
+            s.call(sci::SCI_STYLESETEOLFILLED, fenced_id, 1);
+        }
+
+        s.set_font(sci::STYLE_BRACELIGHT, "Consolas", 11);
+        s.style(sci::STYLE_BRACELIGHT, rgb(0x05, 0x50, 0xae), Some(rgb(0xdb, 0xea, 0xfe)), true, false);
+        s.set_font(sci::STYLE_BRACEBADLIGHT, "Consolas", 11);
+        s.style(sci::STYLE_BRACEBADLIGHT, rgb(0xcf, 0x22, 0x2e), Some(rgb(0xff, 0xeb, 0xe9)), true, false);
+        s.call(sci::SCI_STYLESETFORE, sci::STYLE_INDENTGUIDE, rgb(0xd8, 0xde, 0xe4));
+        s.call(sci::SCI_STYLESETBACK, sci::STYLE_INDENTGUIDE, rgb(0xff, 0xff, 0xff));
+
+        s.call(sci::SCI_INDICSETSTYLE, sci::INDIC_MD_STRIKE, sci::INDIC_STRIKE as isize);
+        s.call(sci::SCI_INDICSETFORE, sci::INDIC_MD_STRIKE, rgb(0x8c, 0x95, 0x9f));
+
+        s.set_font(sci::STYLE_LINENUMBER, "Consolas", 10);
         s.call(sci::SCI_STYLESETFORE, sci::STYLE_LINENUMBER, rgb(0x8c, 0x95, 0x9f));
         s.call(sci::SCI_STYLESETBACK, sci::STYLE_LINENUMBER, rgb(0xf6, 0xf8, 0xfa));
         s.call(sci::SCI_SETCARETLINEVISIBLE, 1, 0);
-        s.call(sci::SCI_SETCARETLINEBACK, rgb(0xf3, 0xf7, 0xfc) as usize, 0);
+        s.call(sci::SCI_SETCARETLINEBACK, rgb(0xf5, 0xf8, 0xfc) as usize, 0);
         s.call(sci::SCI_SETELEMENTCOLOUR, sci::SC_ELEMENT_SELECTION_BACK, 0xFF_FF_D7_B3u32 as isize);
-        s.call(sci::SCI_SETEXTRAASCENT, 1, 0);
+        s.call(sci::SCI_SETEXTRAASCENT, 0, 0);
         s.call(sci::SCI_SETEXTRADESCENT, 1, 0);
         s.call(sci::SCI_SETMARGINWIDTHN, 1, 0);
-        s.call(sci::SCI_SETMARGINLEFT, 0, 6);
+        s.call(sci::SCI_SETMARGINLEFT, 0, 14);
         s.call(sci::SCI_SETSCROLLWIDTH, 1, 0);
         s.call(sci::SCI_SETSCROLLWIDTHTRACKING, 1, 0);
         s.call(sci::SCI_SETMULTIPLESELECTION, 1, 0);
@@ -254,6 +332,7 @@ impl App {
             (d.path.clone(), d.id.clone(), d.restore_backup, d.eol)
         };
         let mut err = Ok(());
+        let mut disk_missing = false;
         let (text, eol) = match &path {
             None => (self.store.read_draft(&id), old_eol),
             Some(p) => match std::fs::read(p) {
@@ -262,11 +341,15 @@ impl App {
                     let eol = textio::detect_eol(&text);
                     if !restore {
                         self.docs[idx].encoding = enc;
+                        if self.docs[idx].syntax == Syntax::Plain {
+                            self.docs[idx].syntax = Syntax::detect_from_content(p, text.as_bytes());
+                        }
                     }
                     self.docs[idx].mtime = file_mtime(p);
                     (text.into_bytes(), eol)
                 }
                 Err(e) => {
+                    disk_missing = true;
                     err = Err(format!("无法读取 {}：{e}", p.display()));
                     (Vec::new(), old_eol)
                 }
@@ -281,10 +364,16 @@ impl App {
         if restore {
             self.docs[idx].restore_backup = false;
             if let Ok(backup) = std::fs::read(self.store.backup_file(&id)) {
-                if backup != text {
+                if backup != text || disk_missing {
                     // Undoable replacement: Ctrl+Z returns to the file's content.
                     self.sci.replace_range(0, self.sci.len(), &backup);
                     self.docs[idx].modified = true;
+                    if disk_missing {
+                        err = Err(format!(
+                            "原文件不存在，已从本地备份恢复未保存内容：{}",
+                            path.as_deref().unwrap_or(Path::new("")).display()
+                        ));
+                    }
                 }
             }
         }
@@ -322,11 +411,19 @@ impl App {
             self.sci.call(sci::SCI_SETDOCPOINTER, 0, self.docs[idx].sci_doc);
             self.loading = false;
         }
-        let d = &self.docs[idx];
+        let (anchor, caret, first_line) = {
+            let d = &self.docs[idx];
+            (d.anchor, d.caret, d.first_line)
+        };
         let len = self.sci.len();
-        self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, d.first_line, 0);
-        self.sci.set_sel(d.anchor.min(len), d.caret.min(len));
-        self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, d.first_line, 0);
+        self.sci.set_sel(anchor.min(len), caret.min(len));
+        self.prev_caret_pos = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+        self.prev_caret_line = self.sci.line_from_pos(self.prev_caret_pos);
+        self.prev_anchor = self.sci.call(sci::SCI_GETANCHOR, 0, 0) as usize;
+        self.sync_md_view();
+        self.apply_syntax_view();
+        self.restyle();
+        self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, first_line, 0);
         self.update_line_number_margin();
         self.ui.ensure_tab_visible(idx, self.docs.len());
         self.refresh_chrome();
@@ -338,7 +435,13 @@ impl App {
     }
 
     pub fn new_draft(&mut self) {
-        let d = Doc::from_state(&TabState { id: new_id(), markdown: true, eol: Eol::Crlf, ..Default::default() });
+        let d = Doc::from_state(&TabState {
+            id: new_id(),
+            markdown: true,
+            syntax: Some(Syntax::Markdown),
+            eol: Eol::Crlf,
+            ..Default::default()
+        });
         let at = if self.docs.is_empty() { 0 } else { self.active + 1 };
         self.docs.insert(at, d);
         self.activate(at);
@@ -366,7 +469,16 @@ impl App {
         // Reuse the state of a recently closed tab (keeps unsaved edits).
         let state = match self.session.closed.iter().position(|t| t.path.as_deref().is_some_and(|p| same_path(p, &path))) {
             Some(i) => self.session.closed.remove(i),
-            None => TabState { id: new_id(), path: Some(path.clone()), markdown: is_markdown_path(&path), ..Default::default() },
+            None => {
+                let syn = Syntax::from_path(&path);
+                TabState {
+                    id: new_id(),
+                    path: Some(path.clone()),
+                    markdown: syn == Syntax::Markdown,
+                    syntax: Some(syn),
+                    ..Default::default()
+                }
+            }
         };
         let d = Doc::from_state(&state);
         let at = if self.docs.is_empty() { 0 } else { self.active + 1 };
@@ -437,6 +549,23 @@ impl App {
         self.save_session();
     }
 
+    pub fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.docs.len() {
+            return;
+        }
+        let keep_id = self.docs[keep_idx].id.clone();
+        if self.active != keep_idx {
+            self.activate(keep_idx);
+        }
+        while self.docs.len() > 1 {
+            if let Some(i) = self.docs.iter().position(|d| d.id != keep_id) {
+                self.close_tab(i);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn push_closed(&mut self, t: TabState) {
         self.session.closed.retain(|c| c.id != t.id);
         self.session.closed.insert(0, t);
@@ -448,11 +577,19 @@ impl App {
             let t = self.session.closed.remove(0);
             match t.path.clone() {
                 Some(p) => {
-                    self.session.closed.insert(0, t);
-                    if self.open_path(&p) {
+                    if p.exists() {
+                        self.session.closed.insert(0, t);
+                        if self.open_path(&p) {
+                            return;
+                        }
+                        self.session.closed.remove(0);
+                    } else if t.modified && self.store.backup_file(&t.id).exists() {
+                        let d = Doc::from_state(&t);
+                        let at = if self.docs.is_empty() { 0 } else { self.active + 1 };
+                        self.docs.insert(at, d);
+                        self.activate(at);
                         return;
                     }
-                    self.session.closed.remove(0);
                 }
                 None => {
                     if self.store.draft_dir(&t.id).exists() {
@@ -471,7 +608,7 @@ impl App {
         }
         let state = match self.session.closed.iter().position(|t| t.id == id) {
             Some(i) => self.session.closed.remove(i),
-            None => TabState { id: id.to_string(), markdown: true, ..Default::default() },
+            None => TabState { id: id.to_string(), markdown: true, syntax: Some(Syntax::Markdown), ..Default::default() },
         };
         self.open_draft_state(state);
     }
@@ -520,8 +657,19 @@ impl App {
         if self.loading {
             return;
         }
+        let mut clear_title = false;
         if let Some(d) = self.docs.get_mut(self.active) {
             d.dirty = true;
+            if d.is_draft() && !d.title.is_empty() && self.sci.len() == 0 {
+                d.title.clear();
+                clear_title = true;
+            }
+        }
+        if clear_title {
+            self.refresh_chrome();
+        }
+        if self.is_wysiwyg_active() {
+            self.sync_md_view();
         }
         unsafe { SetTimer(self.hwnd, TIMER_PERSIST, PERSIST_DELAY_MS, None) };
     }
@@ -535,6 +683,7 @@ impl App {
                 d.modified = !reached;
                 d.dirty = true;
                 self.refresh_chrome();
+                unsafe { SetTimer(self.hwnd, TIMER_PERSIST, PERSIST_DELAY_MS, None) };
             }
         }
     }
@@ -601,9 +750,119 @@ impl App {
         self.session.maximized = self.ui.is_maximized(self.hwnd);
         self.save_session();
         self.writer.finish_pending();
+        self.cleanup_previews();
     }
 
-    // ----- Markdown styling ---------------------------------------------------
+    // ----- Markdown live-preview styling & inline images ----------------------
+
+    pub fn is_wysiwyg_active(&self) -> bool {
+        self.docs.get(self.active).is_some_and(|d| d.is_markdown()) && self.session.wysiwyg
+    }
+
+    pub fn apply_syntax_view(&self) {
+        let syn = self.docs.get(self.active).map_or(Syntax::Plain, |d| d.syntax);
+        let guide = if syn.uses_indent_guides() { sci::SC_IV_LOOKBOTH } else { sci::SC_IV_NONE };
+        self.sci.call(sci::SCI_SETINDENTATIONGUIDES, guide, 0);
+        self.update_brace_highlight();
+    }
+
+    pub fn update_brace_highlight(&self) {
+        let syn = self.docs.get(self.active).map_or(Syntax::Plain, |d| d.syntax);
+        if !syn.uses_brace_match() || self.sci.len() == 0 {
+            self.sci.call(sci::SCI_BRACEHIGHLIGHT, sci::INVALID_POSITION as usize, sci::INVALID_POSITION);
+            return;
+        }
+        let caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+        let len = self.sci.len();
+        let is_brace = |ch: u8| matches!(ch, b'{' | b'}' | b'[' | b']' | b'(' | b')');
+        let check_pos = |pos: usize| -> Option<usize> {
+            if pos >= len {
+                return None;
+            }
+            let ch = self.sci.call(sci::SCI_GETCHARAT, pos, 0) as u8;
+            if !is_brace(ch) {
+                return None;
+            }
+            let st = self.sci.call(sci::SCI_GETSTYLEAT, pos, 0) as u8;
+            if syntax::is_comment_or_string_style(st) {
+                return None;
+            }
+            Some(pos)
+        };
+        let brace_pos = check_pos(caret).or_else(|| caret.checked_sub(1).and_then(check_pos));
+        if let Some(pos) = brace_pos {
+            let matched = self.sci.call(sci::SCI_BRACEMATCH, pos, 0);
+            if matched >= 0 {
+                self.sci.call(sci::SCI_BRACEHIGHLIGHT, pos, matched);
+            } else {
+                self.sci.call(sci::SCI_BRACEBADLIGHT, pos, 0);
+            }
+        } else {
+            self.sci.call(sci::SCI_BRACEHIGHLIGHT, sci::INVALID_POSITION as usize, sci::INVALID_POSITION);
+        }
+    }
+
+    pub fn sync_md_view(&mut self) {
+        if self.docs.is_empty() {
+            return;
+        }
+        let enabled = self.is_wysiwyg_active() && self.sci.len() <= MAX_INLINE_IMG_SCAN_BYTES;
+        let base = self.doc_base_dir(self.active);
+        self.mdview.sync_annotations(&self.sci, &base, &self.ui, enabled);
+    }
+
+    fn line_has_image_token(&self, line: usize) -> bool {
+        let ls = self.sci.pos_from_line(line);
+        let le = self.sci.line_end_pos(line);
+        self.sci.range(ls, le).windows(2).any(|w| w == b"![")
+    }
+
+    fn style_line_range(&self, first_line: usize, line_start: usize, stop: usize) -> Option<i32> {
+        if stop <= line_start {
+            return None;
+        }
+        let s = &self.sci;
+        let syn = self.docs.get(self.active).map_or(Syntax::Plain, |d| d.syntax);
+        s.call(sci::SCI_SETINDICATORCURRENT, sci::INDIC_MD_STRIKE, 0);
+        s.call(sci::SCI_INDICATORCLEARRANGE, line_start, (stop - line_start) as isize);
+        s.call(sci::SCI_STARTSTYLING, line_start, 0);
+        if syn == Syntax::Plain {
+            s.call(sci::SCI_SETSTYLING, stop - line_start, mdstyle::PLAIN as isize);
+            return None;
+        }
+        if syn != Syntax::Markdown {
+            let state = if first_line > 0 { s.call(sci::SCI_GETLINESTATE, first_line - 1, 0) as i32 } else { 0 };
+            let bytes = s.range(line_start, stop).to_vec();
+            let (styles, states) = syntax::style_block(syn, &bytes, state, 0);
+            for (i, st) in states.iter().enumerate() {
+                s.call(sci::SCI_SETLINESTATE, first_line + i, *st as isize);
+            }
+            s.call(sci::SCI_SETSTYLINGEX, styles.len(), styles.as_ptr() as isize);
+            return states.last().copied();
+        }
+        let caret = s.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+        let caret_line = s.line_from_pos(caret);
+        let caret_ls = s.pos_from_line(caret_line);
+        let active_line_offset = caret_line.checked_sub(first_line);
+        let ctx = mdstyle::StyleCtx {
+            wysiwyg: self.session.wysiwyg,
+            active_line_offset,
+            caret_col: Some(caret.saturating_sub(caret_ls)),
+        };
+        let state = if first_line > 0 { s.call(sci::SCI_GETLINESTATE, first_line - 1, 0) as i32 } else { 0 };
+        let bytes = s.range(line_start, stop).to_vec();
+        let (styles, states, strikes) = mdstyle::style_block_with_ctx(&bytes, state, line_start, ctx);
+        for (i, st) in states.iter().enumerate() {
+            s.call(sci::SCI_SETLINESTATE, first_line + i, *st as isize);
+        }
+        s.call(sci::SCI_SETSTYLINGEX, styles.len(), styles.as_ptr() as isize);
+        for (a, b) in strikes {
+            if b > a {
+                s.call(sci::SCI_INDICATORFILLRANGE, a, (b - a) as isize);
+            }
+        }
+        states.last().copied()
+    }
 
     pub fn style_needed(&mut self, end: usize) {
         let s = &self.sci;
@@ -613,38 +872,111 @@ impl App {
         let last_line = s.line_from_pos(end);
         let line_count = s.call(sci::SCI_GETLINECOUNT, 0, 0) as usize;
         let stop = if last_line + 1 < line_count { s.pos_from_line(last_line + 1) } else { s.len() };
+        let _ = self.style_line_range(first_line, line_start, stop);
+    }
+
+    fn restyle_single_line(&self, line: usize) {
+        let s = &self.sci;
+        let line_count = s.call(sci::SCI_GETLINECOUNT, 0, 0).max(1) as usize;
+        if line >= line_count {
+            return;
+        }
+        let old_end = s.call(sci::SCI_GETENDSTYLED, 0, 0) as usize;
+        let line_start = s.pos_from_line(line);
+        if line_start > old_end {
+            return;
+        }
+        let stop = if line + 1 < line_count { s.pos_from_line(line + 1) } else { s.len() };
         if stop <= line_start {
             return;
         }
-        let markdown = self.docs.get(self.active).is_some_and(|d| d.markdown);
-        s.call(sci::SCI_STARTSTYLING, line_start, 0);
-        if !markdown {
-            s.call(sci::SCI_SETSTYLING, stop - line_start, 0);
-            return;
+        let old_state = s.call(sci::SCI_GETLINESTATE, line, 0) as i32;
+        let new_state = self.style_line_range(line, line_start, stop);
+        if new_state == Some(old_state) && old_end > stop {
+            s.call(sci::SCI_STARTSTYLING, old_end, 0);
         }
-        let state = if first_line > 0 { s.call(sci::SCI_GETLINESTATE, first_line - 1, 0) as i32 } else { 0 };
-        let bytes = s.range(line_start, stop).to_vec();
-        let (styles, states) = mdstyle::style_block(&bytes, state);
-        for (i, st) in states.iter().enumerate() {
-            s.call(sci::SCI_SETLINESTATE, first_line + i, *st as isize);
-        }
-        s.call(sci::SCI_SETSTYLINGEX, styles.len(), styles.as_ptr() as isize);
     }
 
-    pub fn restyle(&self) {
+    pub fn on_caret_moved(&mut self) {
+        let caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+        let anchor = self.sci.call(sci::SCI_GETANCHOR, 0, 0) as usize;
+        let cur_line = self.sci.line_from_pos(caret);
+        let prev_line = self.prev_caret_line;
+        let prev_pos = self.prev_caret_pos;
+        let prev_anchor = self.prev_anchor;
+        self.prev_caret_line = cur_line;
+        self.prev_caret_pos = caret;
+        self.prev_anchor = anchor;
+        if !self.loading && caret != prev_pos {
+            self.update_brace_highlight();
+        }
+        if self.loading || !self.is_wysiwyg_active() {
+            return;
+        }
+        if caret == prev_pos && cur_line == prev_line {
+            if anchor != prev_anchor && self.mdview.has_annotations {
+                unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+            }
+            return;
+        }
+        let line_count = self.sci.call(sci::SCI_GETLINECOUNT, 0, 0).max(1) as usize;
+        let cur_has_img = self.line_has_image_token(cur_line);
+        let prev_has_img = prev_line != cur_line && prev_line < line_count && self.line_has_image_token(prev_line);
+        if cur_line == prev_line && !cur_has_img && !self.mdview.has_annotations {
+            return;
+        }
+        if cur_line != prev_line {
+            if prev_line < line_count {
+                self.restyle_single_line(prev_line);
+            }
+            self.restyle_single_line(cur_line);
+        } else if cur_has_img {
+            self.restyle_single_line(cur_line);
+        }
+        if cur_has_img || prev_has_img {
+            self.sync_md_view();
+        }
+        unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+    }
+
+    pub fn restyle(&mut self) {
         self.sci.call(sci::SCI_STARTSTYLING, 0, 0);
+        let eager = self.sci.len().min(65536);
+        if eager > 0 {
+            self.style_needed(eager);
+        }
         unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 1) };
     }
 
-    pub fn set_markdown(&mut self, on: bool) {
+    pub fn set_syntax(&mut self, syntax: Syntax) {
         if let Some(d) = self.docs.get_mut(self.active) {
-            if d.markdown != on {
-                d.markdown = on;
+            if d.syntax != syntax {
+                d.syntax = syntax;
+                self.sync_md_view();
+                self.apply_syntax_view();
                 self.restyle();
                 self.refresh_chrome();
                 self.save_session();
             }
         }
+    }
+
+    pub fn set_markdown(&mut self, on: bool) {
+        self.set_syntax(if on { Syntax::Markdown } else { Syntax::Plain });
+    }
+
+    pub fn toggle_wysiwyg(&mut self) {
+        self.session.wysiwyg = !self.session.wysiwyg;
+        self.sync_md_view();
+        self.apply_syntax_view();
+        self.restyle();
+        self.refresh_chrome();
+        self.save_session();
+        self.set_status(if self.session.wysiwyg {
+            "已开启 Markdown 所见即所得实时预览（Ctrl+/ 切换源码）"
+        } else {
+            "已切换为 Markdown 源码视图（Ctrl+/ 恢复实时预览）"
+        });
     }
 
     // ----- external changes -----------------------------------------------------
@@ -686,10 +1018,16 @@ impl App {
         let r = self.fill_document(idx);
         self.loading = false;
         self.docs[idx].dirty = true;
-        let d = &self.docs[idx];
+        let (caret, first_line) = {
+            let d = &self.docs[idx];
+            (d.caret, d.first_line)
+        };
         let len = self.sci.len();
-        self.sci.set_sel(d.caret.min(len), d.caret.min(len));
-        self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, d.first_line, 0);
+        self.sci.set_sel(caret.min(len), caret.min(len));
+        self.sync_md_view();
+        self.apply_syntax_view();
+        self.restyle();
+        self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, first_line, 0);
         self.persist_active();
         self.refresh_chrome();
         self.set_status(&match r {

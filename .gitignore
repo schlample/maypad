@@ -5,4 +5,3 @@ output/
 *.obj
 *.pdb
 legacy/releases/
-dist/

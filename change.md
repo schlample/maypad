@@ -133,3 +133,119 @@
 - Verified: 33 unit tests; 8 ignored-by-default e2e tests driving the real exe (restore after exit, recovery after kill, reopen closed draft, paste screenshot -> PNG + link, backup-before-save with GBK file, replace-all single undo, screenshot). Release: exe 1.9 MB + Scintilla.dll 1.1 MB; startup-to-window median 205 ms (10 runs, one 2.7 s outlier); private commit 4.4 MiB blank, 7.8 MiB with 30x50 KB drafts visited.
 - Not done: embedded preview pane, find in all open docs, dark theme, tab drag reorder, physical keyboard/IME manual check.
 - Deliverables: dist/MyPad-0.3.0-x64.zip; README.md; scripts/measure.ps1, scripts/package.ps1.
+
+
+## 2026-11-12 16:01 Asia/Shanghai - independent code and architecture audit of v0.3.0
+
+- Request: Review and audit the completed initial v0.3.0 Rust rewrite against the redesign v2 plan.
+- Audit scope: Inspected all 15 Rust source modules (`src/*.rs`, 4,143 lines), `build.rs`, `tests/e2e.rs`, PowerShell scripts, `dist/MyPad-0.3.0-x64.zip`, rendered e2e screenshot, `cargo test` (33/33 passed), `cargo check --all-targets` (0 warnings), and workspace disk usage.
+- Overall verdict: Architecture, build simplicity, binary size (1.92 MiB exe + 1.08 MiB Scintilla.dll), memory footprint (4.4-7.8 MiB), and core workflows (no-prompt close, auto-persisted drafts, Markdown styling + F12 preview, clipboard image paste + `<name>.assets/` migration) meet P0 goals and resolve all major structural flaws of 0.1.1/0.2.0. However, line-by-line review identified concrete bugs to fix before heavy daily reliance.
+- High-priority findings:
+  1. `save_as` (`src/commands.rs`): mutates `d.path`/`d.title` and rewrites image links before `write_file`, rolling back only when `was_draft` is true (corrupting tab path if Save As on an existing file fails or is cancelled on GBK lossy prompt); calls `move_to_trash` without `writer.finish_pending()`, racing with queued draft writes.
+  2. Asset link migration (`src/images.rs`): `rewrite_links` regex `[^)>\r\n]+?` fails on image filenames containing parentheses (e.g. `image-(1).png`), skipping file copy and leaving broken links after Save As.
+  3. Regex single-replace (`src/search.rs`): `expand` slices `&text[..m.1]` before `captures_at`, stripping right-hand context (e.g. `\B`) and silently replacing matches with empty bytes; `replace_all` truncates right context at `hi` for selection replacements; `find_step` recompiles regex and runs full-buffer `count` synchronously on every F3.
+  4. Modal prompt (`src/dialogs.rs`): `Ctrl+G` inner `GetMessageW` loop swallows `WM_QUIT` without re-posting `PostQuitMessage`, leaving a headless zombie process holding the single-instance mutex if the main window closes while the dialog is open.
+  5. GDI & Win32 (`src/ui.rs`, `src/main.rs`): `paint()` allocates a full-window `w x h` `CreateCompatibleBitmap` (up to ~33 MB at 4K) on every keystroke/caret move just to blit the 32px tab bar and 24px status bar; window position restore lacks off-screen monitor validation (`MonitorFromRect`) and mixes workspace/screen coordinates; `WM_ACTIVATE` omits flush on focus loss (`WA_INACTIVE`); `forward_to_existing` sends `WM_COPYDATA` with empty dangling slice when `args` is empty and matches `FindWindowW` across different `MYPAD_DATA_DIR` profiles.
+- Medium/UX & workspace findings:
+  1. Scintilla's default right-click menu is English and its `Paste` command bypasses `App::paste()`, so right-click paste cannot paste screenshots; >11 tabs leave no blank area for double-click new-tab and have no overflow indicator; status bar right-side width calculation assumes 7px/char and overlaps CJK text; `UTF-16 BE` detected in `textio.rs` is missing from the Encoding menu; `set_encoding` marks `dirty` without arming persist timer; `reopen_closed` drops modified backups if the original disk file was moved/deleted; F12 preview `<base href>` becomes stale right after draft Save As and `%TEMP%\mypad-preview` is never cleaned.
+  2. Disk space: `target/` currently uses ~1.02 GB and can be cleaned (`cargo clean`) if incremental builds are paused; duplicate `dist/` line in `.gitignore`.
+
+
+## 2026-11-12 17:01 Asia/Shanghai - high-risk fixes, inline image display, and Typora-style live preview (v0.4.0)
+
+- Request: Fix all high-risk issues from the v0.3.0 audit, render pasted images directly inline instead of raw `![](...)` links, and display Markdown as Typora-style seamless live preview by default.
+- High-risk & UX fixes completed:
+  1. `save_as` (`src/commands.rs`): Flushes pending `Writer` jobs before migrating assets or moving draft directories to trash; validates/encodes text and completes `atomic_write` before mutating `d.path`, `d.title`, or the Scintilla buffer so cancelled GBK lossy prompts or disk errors leave open state untouched.
+  2. Balanced link & asset parser (`src/images.rs`): Replaced fragile regex in `rewrite_links` with `parse_md_link` supporting `<...>` paths and balanced parentheses (e.g. `screenshot(1).png`), fixed `u64` channel math in `dib_to_png`, and added PNG + GDI+ (`Win32_Graphics_GdiPlus`) PARGB decoding and box-filter anti-aliased scaling.
+  3. Search & regex boundary accuracy (`src/search.rs`, `src/commands.rs`): Preserved full right-hand buffer context in `expand`, `find_forward`, `find_backward`, `count`, and `replace_all` so `\b`/`\B`/`$` assertions at match or selection boundaries evaluate accurately; cached compiled `Regex` across repeated `F3` steps and skipped full-file `count` above 16 MiB.
+  4. Win32 lifecycle & GDI fixes (`src/dialogs.rs`, `src/ui.rs`, `src/main.rs`, `src/app.rs`, `src/preview.rs`, `src/clipboard.rs`): Re-posted `WM_QUIT` from modal `prompt` loop; replaced full-window `w x h` GDI bitmap in `paint()` with a compact strip buffer and exact `GetTextExtentPoint32W` CJK status measurement; added `+` new-tab and `‹`/`›` overflow buttons plus Chinese editor/tab context menus; added `MonitorFromRect` off-screen window check, profile-isolated `EnumWindows`+`GetPropW` single-instance forwarding (skipping empty `WM_COPYDATA`), immediate flush on `WA_INACTIVE`, `UTF-16 BE` menu option, deleted-file backup recovery in `reopen_closed`, empty `CF_UNICODETEXT` clipboard guard for chat/Electron screenshot copies, and preview temp file cleanup on exit.
+- Typora-style live preview & inline image rendering (`src/mdstyle.rs`, `src/mdview.rs`, `src/sci.rs`):
+  - Single-pane WYSIWYG Markdown mode enabled by default (`Ctrl+/` toggles raw Markdown source vs live preview, while disk files remain standard UTF-8 Markdown).
+  - Non-active lines collapse `#`, `**`, `*`, `~~`, `` ` ``, `[`+`](url)`, `---`, and ```` ``` ```` delimiters via `SCI_STYLESETVISIBLE(..., 0)`, rendering headings with H1/H2 dividers, bold/italic/bold-italic, `INDIC_STRIKE` strikethrough, inline code & full-width shaded code blocks with language badges, blockquote bars, horizontal rules, and clickable `- [ ]` / `- [x]` checkboxes; moving the caret onto a line reveals muted markers for seamless editing.
+  - Pasting (`Ctrl+V` / `Ctrl+Shift+V` / context menu) or dropping images saves PNG/assets and immediately hides `![](...)` syntax while reserving exact vertical height via `SCI_ANNOTATIONSETTEXT` and painting anti-aliased pre-composited bitmaps inline (single-click selects with `WxH` badge, double-click opens externally, `Backspace`/`Delete` removes the hidden image token atomically with single-step `Ctrl+Z` undo).
+- Verification & measurements:
+  - `cargo check --all-targets`: 0 warnings.
+  - `cargo test`: 38/38 unit tests passed.
+  - `cargo test --test e2e -- --ignored --test-threads=1`: 9/9 end-to-end Win32 tests passed; visual check confirmed on `target/tmp/e2e-screenshot.png`.
+  - Release build (`dist/MyPad-0.4.0-x64.zip`, 1.48 MiB; `mypad.exe` 2.03 MiB): warm startup median 209 ms; blank private commit 4.8 MiB; 30 visited 50 KiB live-preview drafts private commit 7.8 MiB.
+
+## 2026-11-13 10:12 Asia/Shanghai - create desktop shortcut on OneDrive Desktop
+
+- Request: Place a shortcut for MyPad on the current OneDrive Desktop.
+- Response summary: Detected the active shell/OneDrive Desktop directory (`E:\OneDrive\桌面`) and created `E:\OneDrive\桌面\MyPad.lnk` pointing to the portable release binary `F:\code\mypad\dist\MyPad\mypad.exe` (working directory `F:\code\mypad\dist\MyPad`, embedded application icon).
+
+
+## 2026-11-13 10:42 Asia/Shanghai - fix select-all deletion with inline images and text
+
+- Request: Fix the bug where selecting all (`Ctrl+A`) cannot delete inline images and text together when both exist in the editor.
+- Root cause: Scintilla treats any style with `SCI_STYLESETVISIBLE(..., 0)` (`SYNTAX_HIDDEN` for inline `![](...)` image tokens and collapsed WYSIWYG Markdown markers, plus `CODEFENCE_HIDDEN`) as protected (`Style::IsProtected() == !(changeable && visible)`), causing `Editor::SelectionContainsProtected()` to silently block interactive `Backspace`, `Delete`, `Cut`, `Paste`, and typing/Enter replacements whenever a selection spans hidden image or Markdown syntax. In addition, `on_editor_atomic_delete` returned early whenever `sel_start != sel_end`.
+- Changes:
+  1. Added `Sci::selection_empty()` and `Sci::delete_selection()` (`src/sci.rs`) using programmatic `SCI_DELETERANGE` inside `SCI_BEGINUNDOACTION`..`SCI_ENDUNDOACTION` (supporting both single and multi-selection ranges) to bypass Scintilla's hidden-style protection while preserving single-step `Ctrl+Z` undo.
+  2. Updated editor deletion, cut (`Ctrl+X` / `Shift+Delete` / `CMD_CUT`), paste (`Ctrl+V` / `CMD_PASTE`), line deletion (`Ctrl+Shift+K`), `Ctrl+A` accelerator, `Shift+Click` image range extension, mouse-drag selection snapping across zero-width inline images, and `Enter` / character / IME replacement over non-empty selections (`src/commands.rs`, `src/mdview.rs`, `src/main.rs`, `src/app.rs`).
+  3. Tracked `prev_anchor` in `App::on_caret_moved()` (`src/app.rs`) so `Ctrl+A` immediately repaints inline image selection borders even when the caret is already at EOF.
+- Verification & build:
+  - `cargo check --all-targets`: 0 warnings.
+  - `cargo test --bins`: 38/38 unit tests passed.
+  - Added and passed end-to-end test `select_all_deletes_images_and_text_together` (`tests/e2e.rs`) covering `Select All` + `Backspace` / `Delete` / `Cut` / `Enter` / typing replacement, single-image selection delete, mouse-drag selection past trailing images, and single-step `Undo`.
+  - Rebuilt release binary and updated `dist/MyPad/mypad.exe` and `dist/MyPad-0.4.0-x64.zip`.
+
+## 2026-11-13 10:52 Asia/Shanghai - fix stray [BS] control character after Backspace delete
+
+- Request: Fix stray `BS` (`0x08`) control character badge left behind in the editor after Select All + physical `Backspace`.
+- Root cause: On physical `Backspace`, `TranslateMessage(&msg)` in the main Win32 loop queued `WM_CHAR(0x08)` before `DispatchMessageW`. Because `editor_proc` consumed `WM_KEYDOWN(VK_BACK)` and returned `0` without calling Scintilla's `WM_KEYDOWN`, Scintilla's internal `lastKeyDownConsumed` flag stayed `false`, so Scintilla's `WM_CHAR` handler inserted literal `0x08` (`[BS]`) on the following message.
+- Changes:
+  1. Handled editor `VK_BACK` / `VK_DELETE` inside `App::pre_translate()` (`src/commands.rs`) prior to `TranslateMessage(&msg)` so no `WM_CHAR(0x08)` / `WM_CHAR(0x7F)` is generated for intercepted deletes.
+  2. Added an explicit control-character guard in `editor_proc(WM_CHAR)` (`src/main.rs`) returning `0` whenever `wp < 0x20 || wp == 0x7F || ctrl_only`, preventing `BS`, `DEL`, `ESC`, or unbound `Ctrl+<key>` control badges from ever being inserted via `WM_CHAR`.
+  3. Cleared draft `d.title` and refreshed window/tab chrome immediately in `App::on_text_changed()` (`src/app.rs`) when buffer length reaches `0`.
+- Verification & build:
+  - Extended `select_all_deletes_images_and_text_together` (`tests/e2e.rs`) to post `WM_KEYDOWN(VK_BACK)` through the real `GetMessageW` -> `TranslateMessage` queue as well as direct `WM_CHAR(0x08)` / `WM_CHAR(0x7F)` and `VK_TAB` / `VK_RETURN` checks; passed (`1/1`), along with `cargo check --all-targets` (0 warnings) and `cargo test --bins` (`38/38`).
+  - Rebuilt and updated `dist/MyPad/mypad.exe` and `dist/MyPad-0.4.0-x64.zip`.
+
+
+## 2026-11-13 15:09 Asia/Shanghai - fix excessive editor line spacing
+
+- Request: Fix excessive vertical line spacing in MyPad so ordinary body lines and plain-text notes match compact editor typography (comparable to Notepad++).
+- Root cause:
+  1. Scintilla enforces a single uniform `lineHeight = maxAscent + maxDescent + extraAscent + extraDescent` across all 256 defined styles (`0..255`), regardless of whether a style is used in the active buffer. Setting `mdstyle::H1` to `17`pt (`H2` `14`pt, `H3` `12`pt) in `App::configure_view()` (`src/app.rs`) forced every 11pt body line and `.txt` line to use 17pt vertical metrics and pushed the 11pt glyph baseline downward inside the caret-line highlight bar.
+  2. `SCI_SETEXTRAASCENT(3)` + `SCI_SETEXTRADESCENT(3)` added another 6px per row on top of `"Microsoft YaHei UI"`'s native CJK internal leading, inflating line height to ~51px at 144 DPI (~36px at 96 DPI).
+- Changes:
+  1. Updated `App::configure_view()` (`src/app.rs`): restrained heading sizes to compact metrics (`H1` `12`pt bold + bottom divider, `H2` `11`pt bold + bottom divider, `H3` `11`pt bold slate-blue `#1f4e8c`, `H4` `11`pt bold muted `#57606a`) and set `SCI_SETEXTRAASCENT(0)` / `SCI_SETEXTRADESCENT(1)`, reducing line height from ~51px to 32px at 144 DPI (~21px at 96 DPI) and centering 11pt glyphs inside the caret-line highlight.
+  2. Added end-to-end regression & visual test `line_height_stays_compact_and_renders_cleanly` (`tests/e2e.rs`) verifying `SCI_TEXTHEIGHT` bounds and overlay alignment (URL underlines, headings, checkboxes, blockquote bar, and inline images).
+- Verification & build:
+  - `cargo check --all-targets`: 0 warnings.
+  - `cargo test --bins`: 38/38 unit tests passed.
+  - `cargo test --test e2e` (`line_height_stays_compact_and_renders_cleanly`, `select_all_deletes_images_and_text_together`, `wysiwyg_toggle_and_isolated_instances`): passed; visual check verified on `target/tmp/line-spacing-check.png`.
+  - Rebuilt release binary and updated `dist/MyPad/mypad.exe` and `dist/MyPad-0.4.0-x64.zip`.
+
+
+## 2026-11-26 16:49 Asia/Shanghai - design for common config/file format display support
+
+- Request: Asked how MyPad can support displaying common file formats such as configuration files.
+- Response summary: Analyzed MyPad's current Win32 + Scintilla 5.6.9 container-lexer architecture (`src/mdstyle.rs`, `src/app.rs`, `src/store.rs`, `src/ui.rs`, `src/commands.rs`, `src/dialogs.rs`) and compared three approaches: (A, recommended) extending the existing Rust container lexer with a unified lightweight `src/syntax.rs` using shared semantic token styles (IDs 40..55, <=11pt to preserve compact line height) and per-line `SCI_SETLINESTATE` state machines for JSON/JSONC, INI/CFG/CONF/.env/.properties, TOML, YAML, XML/HTML, etc.; (B) bundling `Lexilla.dll` (heavier ~2-3 MiB footprint, only justified for dozens of programming languages); (C) `syntect` / `tree-sitter` (too heavy for MyPad's lightweight goals). Outlined concrete integration points: replacing boolean `markdown` with a backward-compatible `Syntax` enum + filename/extension/content detection, shared semantic token palette, incremental line-based lexers (reusable inside Markdown fenced code blocks), optional readability enhancements (brace matching, indentation guides, long-line guard, JSON pretty-print/validation via existing `serde_json`), and UI wiring (Format submenu, status bar display, file dialog filters). Proposal only; no source code modified.
+
+
+## 2026-11-26 17:05 Asia/Shanghai - implement config/file format highlighting, brace matching & JSON tools
+
+- Request: Implement all proposed features for displaying common file & configuration formats in MyPad.
+- Changes:
+  1. Added `src/syntax.rs` (`mod syntax` in `src/main.rs`) with `Syntax` enum (`Plain`, `Markdown`, `Json`, `Ini`, `Toml`, `Yaml`, `Xml`, `Shell`, `Log`), path/filename/content-based auto-detection (`.env`, `hosts`, `.gitconfig`, `Cargo.lock`, `Dockerfile`, `.json`/`.jsonc`, `.toml`, `.yaml`/`.yml`, `.ini`/`.conf`/`.cfg`/`.properties`, `.xml`/`.html`/`.svg`, `.sh`/`.ps1`/`.bat`, `.log`), incremental line-based lexers with 16 KiB per-line scan guard, and `serde_json`-backed `format_json` / `validate_json` helpers.
+  2. Extended `src/sci.rs` with `SCI_GETCHARAT`, `SCI_GETSTYLEAT`, `SCI_SETINDENTATIONGUIDES`, `SCI_BRACEHIGHLIGHT`, `SCI_BRACEBADLIGHT`, `SCI_BRACEMATCH`, `STYLE_BRACELIGHT`, `STYLE_BRACEBADLIGHT`, `STYLE_INDENTGUIDE`, and `SC_IV_*` constants.
+  3. Extended `src/mdstyle.rs` to bit-pack fence kind + `Syntax` ID + sub-lexer line state inside `State` (`i32`) so Markdown fenced code blocks (` ```json `, ` ```yaml `, ` ```toml `, etc.) reuse the same syntax highlighters with `CODE_STYLE_OFFSET` (`56..65`).
+  4. Updated `src/store.rs` (`TabState::syntax`, `resolved_syntax()`) for backward-compatible session deserialization from legacy `markdown: bool`.
+  5. Updated `src/app.rs` (`Doc::syntax`, shared 10-token semantic palette at `40..49` and `56..65` <= 11pt to preserve compact line height, `apply_syntax_view()`, `update_brace_highlight()`, indentation guides, `set_syntax()`, and content fallback detection).
+  6. Updated `src/commands.rs`, `src/ui.rs`, and `src/dialogs.rs` with a "视图 -> 语法格式" submenu, "编辑 -> JSON 工具" (`Ctrl+Shift+J` pretty format, minify, validate with line/col jump), JSON context menu entries, status bar format labels, and config file dialog filters.
+  7. Added unit tests in `src/syntax.rs`, `src/mdstyle.rs`, `src/store.rs`, and E2E tests `config_formats_highlight_brace_and_json_format` + `markdown_wysiwyg_and_line_height` in `tests/e2e.rs`. Note: a prior `git checkout -- tests/e2e.rs` during duplicate-edit recovery removed uncommitted local tests that had been present in `tests/e2e.rs` (`wysiwyg_toggle_and_isolated_instances`, `select_all_deletes_images_and_text_together`, `line_height_stays_compact_and_renders_cleanly`).
+- Verification:
+  - `cargo check --all-targets`: 0 warnings.
+  - `cargo test --bins`: 44/44 unit tests passed.
+  - `cargo test --test e2e`: passed `config_formats_highlight_brace_and_json_format`, `markdown_wysiwyg_and_line_height`, `file_edits_go_to_backup_until_saved`, and `replace_all_is_one_undo` (4/4 run).
+  - Release build via `scripts/package.ps1` failed with `os error 5` (Access Denied) because `F:\code\mypad\target\release\mypad.exe` is currently locked by an external running process (PID 26256, started 14:56); left untouched pending user closing it.
+
+
+## 2026-11-26 17:10 Asia/Shanghai - rebuild release package and check git remote tracking
+
+- Request: User closed the running MyPad instance and asked to rebuild the release package and check whether the current Git repository points to any actual remote.
+- Changes & verification:
+  - Re-ran `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` cleanly (exit code 0).
+  - Updated `dist/MyPad/mypad.exe` (2,179,584 bytes) and `dist/MyPad-0.4.0-x64.zip` (1,584,790 bytes).
+  - Checked `git remote -v` (empty output) and `git branch -vv` (`* main 4cdfaed MyPad 0.3.0: ...` with no upstream tracking branch). Confirmed the repository is local-only with no remote URL configured.

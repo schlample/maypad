@@ -1,9 +1,8 @@
-//! Markdown preview in the default browser.
+//! Markdown preview in the default browser (secondary full-HTML preview via F12).
 //!
-//! The page is regenerated whenever the document is persisted. A tiny version
-//! script next to the page is polled once per second; when its number changes
-//! the page reloads and restores its scroll position. No WebView is hosted in
-//! the editor process, so preview costs nothing until it is used.
+//! The page is regenerated whenever the document is persisted or saved. A tiny
+//! version script next to the page is polled once per second; when its number
+//! changes the page reloads and restores its scroll position.
 
 use crate::app::App;
 use crate::win::wide;
@@ -25,8 +24,13 @@ li input[type=checkbox]{margin-right:.4em}
 
 pub fn file_url(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    let mut out = String::from("file:///");
-    for c in s.trim_start_matches('/').chars() {
+    let (prefix, rest) = if let Some(unc) = s.strip_prefix("//") {
+        ("file://", unc)
+    } else {
+        ("file:///", s.trim_start_matches('/'))
+    };
+    let mut out = String::from(prefix);
+    for c in rest.chars() {
         match c {
             ' ' => out.push_str("%20"),
             '#' => out.push_str("%23"),
@@ -39,7 +43,11 @@ pub fn file_url(p: &Path) -> String {
 }
 
 fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn escape_js_single(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 pub fn render_html(markdown: &str, title: &str, base_dir: &Path, version_url: &str, version: u64) -> String {
@@ -60,7 +68,9 @@ addEventListener('load',function(){{var y=sessionStorage.getItem('mypad-y');if(y
 </script></head><body>
 {body}
 </body></html>"#,
-        title = escape_html(title)
+        base = escape_html(&base),
+        title = escape_html(title),
+        version_url = escape_js_single(version_url),
     )
 }
 
@@ -69,8 +79,8 @@ pub fn preview_dir() -> PathBuf {
 }
 
 impl App {
-    fn doc_base_dir(&self) -> PathBuf {
-        let d = &self.docs[self.active];
+    pub fn doc_base_dir(&self, idx: usize) -> PathBuf {
+        let d = &self.docs[idx];
         match &d.path {
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
             None => self.store.draft_dir(&d.id),
@@ -86,10 +96,14 @@ impl App {
         let html_path = dir.join(format!("{}.html", d.id));
         let js_path = dir.join(format!("{}.v.js", d.id));
         let title = d.display_title();
-        let base = self.doc_base_dir();
+        let base = self.doc_base_dir(self.active);
         let page = render_html(&String::from_utf8_lossy(bytes), &title, &base, &file_url(&js_path), version);
         self.writer.write(&html_path, page.into_bytes());
         self.writer.write(&js_path, format!("mypadVersion({version});").into_bytes());
+        if !self.preview_files.contains(&html_path) {
+            self.preview_files.push(html_path.clone());
+            self.preview_files.push(js_path);
+        }
         html_path
     }
 
@@ -104,7 +118,13 @@ impl App {
         let op = wide("open");
         let file = crate::win::wide_path(&page);
         unsafe { ShellExecuteW(self.hwnd, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-        self.set_status("已在浏览器中打开预览，编辑后约 1 秒自动刷新");
+        self.set_status("已在浏览器中打开外部预览，编辑后约 1 秒自动刷新");
+    }
+
+    pub fn cleanup_previews(&mut self) {
+        for p in self.preview_files.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -113,16 +133,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn url_encoding() {
+    fn url_encoding_and_unc() {
         assert_eq!(file_url(Path::new(r"C:\a b\#1\中.md")), "file:///C:/a%20b/%231/中.md");
+        assert_eq!(file_url(Path::new(r"\\srv\share\a b.md")), "file://srv/share/a%20b.md");
     }
 
     #[test]
-    fn renders_tables_tasks_and_base() {
-        let html = render_html("| a |\n|---|\n| 1 |\n\n- [x] t\n\n![](assets/p.png)", "<t>", Path::new(r"C:\d"), "file:///x.js", 3);
+    fn renders_tables_tasks_and_escaped_base() {
+        let html = render_html("| a |\n|---|\n| 1 |\n\n- [x] t\n\n![](assets/p.png)", "<t>", Path::new(r"C:\R&D"), "file:///x.js", 3);
         assert!(html.contains("<table>"));
         assert!(html.contains("checkbox"));
-        assert!(html.contains(r#"<base href="file:///C:/d/">"#));
+        assert!(html.contains(r#"<base href="file:///C:/R&amp;D/">"#));
         assert!(html.contains(r#"src="assets/p.png""#));
         assert!(html.contains("&lt;t&gt;"));
         assert!(html.contains("MYPAD_VERSION=3"));

@@ -183,3 +183,10 @@ flowchart LR
 1. 先执行 `git init`，把现状作为第一个提交，旧代码移到 `legacy/` 归档。
 2. 构建：只用 `cargo build --release`。Scintilla/Lexilla 以预编译 DLL 动态加载，不编译 C++，也不用 SQLite，因此不需要 C 编译器。P0 第一步先验证本机已装的 `x86_64-pc-windows-gnu` 目标能否直接构建；不行就通过 VS Installer 补装 Windows SDK 组件。完成后弃用 `output/toolchain`。
 3. 可回收空间约 13.4 GB：`src-tauri/target` 9.0 GB、`output/toolchain` 2.7 GB、`native/target` 1.1 GB、`output/jobs` 0.5 GB，另有 `node_modules`。**删除前需要你确认。**
+
+---
+
+## 10. 实施进展补充（v0.4.0，2026-11-12）
+
+- **高危缺陷闭环**：已完成 `save_as` 写前同步刷盘与失败无损中止（消除后台写线程竞态与半改写状态）、平衡括号及 `<...>` 路径资源迁移解析、正则单步/选区替换右侧零宽断言（`\b`/`\B`/`$`）上下文保留、模态输入框 `WM_QUIT` 透传、自绘条带局部双缓冲（消除全窗口大位图分配）、多显示器越界校验、按数据目录隔离的单实例转发及失焦即时落盘。
+- **Typora 式单栏实时预览与图片直显（无 WebView2 内存膨胀）**：基于 Scintilla `SCI_STYLESETVISIBLE` 零宽语法折叠、`SCI_ANNOTATIONSETTEXT` 精确行高预留与子类化 GDI/GDI+ 脏矩形预合成绘制（`src/mdstyle.rs` + `src/mdview.rs`），在不引入 WebView2 进程的前提下实现单栏实时预览（`Ctrl+/` 切换源码）与 `Ctrl+V` 截图直接内联渲染位图、可点击复选框、原子退格删图。实测启动中位数 209 ms，空白私有内存 4.8 MiB，遍历 30 个 50 KiB 草稿私有内存保持 7.8 MiB。

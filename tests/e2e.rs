@@ -424,3 +424,114 @@ fn screenshot_for_visual_check() {
     }
     close(&p, main);
 }
+
+
+#[test]
+#[ignore]
+fn config_formats_highlight_brace_and_json_format() {
+    const CMD_JSON_FORMAT: usize = 190;
+    const CMD_JSON_MINIFY: usize = 191;
+    const SCI_GETSTYLEAT: u32 = 2010;
+    const SCI_GETINDENTATIONGUIDES: u32 = 2133;
+    const SCI_TEXTHEIGHT: u32 = 2279;
+    const SCI_UNDO: u32 = 2176;
+
+    let data = temp_dir("cfg");
+    let docs = temp_dir("cfg-docs");
+    let json_p = docs.join("app.json");
+    let ini_p = docs.join("app.ini");
+    let yaml_p = docs.join("app.yaml");
+    let toml_p = docs.join("app.toml");
+    let xml_p = docs.join("app.xml");
+
+    std::fs::write(&json_p, r#"{"host":"127.0.0.1","port":8080,"tls":true}"#).unwrap();
+    std::fs::write(&ini_p, "[server]\r\n; comment\r\nport = 8080\r\n").unwrap();
+    std::fs::write(&yaml_p, "server:\r\n  port: 8080\r\n").unwrap();
+    std::fs::write(&toml_p, "[package]\r\nname = \"mypad\"\r\n").unwrap();
+    std::fs::write(&xml_p, "<!-- c --><root k=\"v\"/>").unwrap();
+
+    let p = launch(&data, &[&json_p], SW_SHOWMINNOACTIVE as u16);
+    let main = main_window(&p);
+    let ed = editor(main);
+    wait_until("json loaded", 5000, || get_text(ed).contains("\"host\""));
+    unsafe { UpdateWindow(ed) };
+    std::thread::sleep(Duration::from_millis(80));
+
+    // JSON token styles (43=KEY, 44=STRING, 45=NUMBER, 46=KEYWORD) & indent guides
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETSTYLEAT, 1, 0) }, 43 /* TOK_KEY */);
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETSTYLEAT, 9, 0) }, 44 /* TOK_STRING */);
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETSTYLEAT, 28, 0) }, 45 /* TOK_NUMBER */);
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETSTYLEAT, 39, 0) }, 46 /* TOK_KEYWORD */);
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETINDENTATIONGUIDES, 0, 0) }, 3 /* SC_IV_LOOKBOTH */);
+
+    // Compact line height must stay unaffected
+    let line_h = unsafe { SendMessageW(ed, SCI_TEXTHEIGHT, 0, 0) };
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(main) }.max(96) as isize;
+    let max_expected = (25 * dpi + 95) / 96;
+    assert!(line_h <= max_expected, "line height {line_h}px exceeded {max_expected}px");
+
+    // Pretty format -> single-step undo -> minify
+    command(main, CMD_JSON_FORMAT);
+    let formatted = get_text(ed);
+    assert!(formatted.contains('\n') && formatted.contains("  \"host\""));
+    unsafe { SendMessageW(ed, SCI_UNDO, 0, 0) };
+    assert_eq!(get_text(ed), r#"{"host":"127.0.0.1","port":8080,"tls":true}"#);
+    command(main, CMD_JSON_MINIFY);
+    assert_eq!(get_text(ed), r#"{"host":"127.0.0.1","port":8080,"tls":true}"#);
+    close(&p, main);
+
+    // Verify INI, YAML, TOML, XML auto-detection & highlighting on open
+    for (file, checks) in [
+        (&ini_p, vec![(1usize, 42isize), (10, 41), (21, 43)]),
+        (&yaml_p, vec![(0usize, 43isize), (11, 43), (17, 45)]),
+        (&toml_p, vec![(1usize, 42isize), (11, 43), (19, 44)]),
+        (&xml_p, vec![(1usize, 41isize), (11, 42), (16, 43), (18, 44)]),
+    ] {
+        let d2 = temp_dir("cfg-sub");
+        let p2 = launch(&d2, &[file], SW_SHOWMINNOACTIVE as u16);
+        let m2 = main_window(&p2);
+        let e2 = editor(m2);
+        wait_until("file loaded", 5000, || !get_text(e2).is_empty());
+        unsafe { UpdateWindow(e2) };
+        std::thread::sleep(Duration::from_millis(80));
+        for (pos, expected_style) in checks {
+            assert_eq!(
+                unsafe { SendMessageW(e2, SCI_GETSTYLEAT, pos, 0) },
+                expected_style,
+                "style mismatch in {} at byte {pos}",
+                file.display()
+            );
+        }
+        close(&p2, m2);
+    }
+}
+
+#[test]
+#[ignore]
+fn markdown_wysiwyg_and_line_height() {
+    const CMD_WYSIWYG: usize = 157;
+    const SCI_GOTOPOS: u32 = 2025;
+    const SCI_GETSTYLEAT: u32 = 2010;
+    const SCI_TEXTHEIGHT: u32 = 2279;
+
+    let data = temp_dir("md-lh");
+    let p = launch(&data, &[], SW_SHOWMINNOACTIVE as u16);
+    let main = main_window(&p);
+    let ed = editor(main);
+    set_text(ed, "# 标题\r\n正文 **粗体** `代码`");
+    unsafe { SendMessageW(ed, SCI_GOTOPOS, "# 标题\r\n".len(), 0) };
+    unsafe { UpdateWindow(ed) };
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETSTYLEAT, 0, 0) }, 15 /* SYNTAX_HIDDEN */);
+    let line_h = unsafe { SendMessageW(ed, SCI_TEXTHEIGHT, 0, 0) };
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(main) }.max(96) as isize;
+    let max_expected = (25 * dpi + 95) / 96;
+    assert!(line_h <= max_expected, "Markdown line height {line_h}px exceeded {max_expected}px");
+
+    command(main, CMD_WYSIWYG);
+    unsafe { UpdateWindow(ed) };
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(unsafe { SendMessageW(ed, SCI_GETSTYLEAT, 0, 0) }, 1 /* H1 */);
+    command(main, CMD_WYSIWYG);
+    close(&p, main);
+}

@@ -13,7 +13,7 @@ pub enum Mode {
     Regex,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
     pub pattern: String,
     pub mode: Mode,
@@ -75,38 +75,53 @@ fn next_char_boundary(text: &[u8], pos: usize) -> usize {
 }
 
 /// Find the first match starting at or after `from` inside `[lo, hi)`.
-/// An empty match exactly at `from` is skipped when `skip_empty_at_from`.
+/// Searches on the full `text` so word/line boundary assertions at `lo`/`hi`
+/// see real surrounding characters instead of synthetic slice boundaries.
 pub fn find_forward(re: &Regex, text: &[u8], from: usize, lo: usize, hi: usize, skip_empty_at_from: bool) -> Option<(usize, usize)> {
-    let hay = &text[..hi];
+    let hi = hi.min(text.len());
     let mut start = from.clamp(lo, hi);
-    loop {
-        let m = re.find_at(hay, start)?;
+    while start <= hi {
+        let m = re.find_at(text, start)?;
+        if m.start() > hi {
+            return None;
+        }
+        if m.end() > hi {
+            if m.start() >= hi {
+                return None;
+            }
+            start = next_char_boundary(text, m.start());
+            continue;
+        }
         if m.start() == m.end() && m.start() == from && skip_empty_at_from {
             if start >= hi {
                 return None;
             }
             start = next_char_boundary(text, start);
-            if start > hi {
-                return None;
-            }
             continue;
         }
         return Some((m.start(), m.end()));
     }
+    None
 }
 
 /// Find the last match that starts before `before` inside `[lo, hi)`.
 pub fn find_backward(re: &Regex, text: &[u8], before: usize, lo: usize, hi: usize) -> Option<(usize, usize)> {
-    let hay = &text[..hi];
+    let hi = hi.min(text.len());
     let mut last = None;
     let mut start = lo;
-    while start <= hi {
-        let Some(m) = re.find_at(hay, start) else { break };
-        if m.start() >= before {
+    let mut steps = 0usize;
+    while start <= hi && steps < 2_000_000 {
+        let Some(m) = re.find_at(text, start) else { break };
+        if m.start() >= before || m.start() > hi {
             break;
         }
-        last = Some((m.start(), m.end()));
-        start = if m.end() > m.start() { m.end() } else { next_char_boundary(text, m.end()) };
+        steps += 1;
+        if m.end() <= hi {
+            last = Some((m.start(), m.end()));
+            start = if m.end() > m.start() { m.end() } else { next_char_boundary(text, m.end()) };
+        } else {
+            start = next_char_boundary(text, m.start());
+        }
     }
     last
 }
@@ -124,18 +139,28 @@ pub fn find_wrapping(re: &Regex, text: &[u8], sel: (usize, usize), lo: usize, hi
         if let Some(m) = find_backward(re, text, sel.0, lo, hi) {
             return Some((m, false));
         }
-        find_backward(re, text, hi + 1, lo, hi).map(|m| (m, true))
+        find_backward(re, text, hi.saturating_add(1), lo, hi).map(|m| (m, true))
     }
 }
 
 /// Count matches in `[lo, hi)` and return the 1-based index of `current`.
 pub fn count(re: &Regex, text: &[u8], lo: usize, hi: usize, current: Option<usize>) -> (usize, Option<usize>) {
+    let hi = hi.min(text.len());
     let mut n = 0;
     let mut idx = None;
     let mut start = lo;
-    let hay = &text[..hi];
     while start <= hi {
-        let Some(m) = re.find_at(hay, start) else { break };
+        let Some(m) = re.find_at(text, start) else { break };
+        if m.start() > hi {
+            break;
+        }
+        if m.end() > hi {
+            if m.start() >= hi {
+                break;
+            }
+            start = next_char_boundary(text, m.start());
+            continue;
+        }
         n += 1;
         if Some(m.start()) == current {
             idx = Some(n);
@@ -148,7 +173,7 @@ pub fn count(re: &Regex, text: &[u8], lo: usize, hi: usize, current: Option<usiz
     (n, idx)
 }
 
-/// Expand the replacement for one match.
+/// Expand the replacement for one match, preserving full right-hand context in `text`.
 pub fn expand(re: &Regex, mode: Mode, replacement: &str, text: &[u8], m: (usize, usize)) -> Vec<u8> {
     match mode {
         Mode::Normal => replacement.as_bytes().to_vec(),
@@ -156,10 +181,13 @@ pub fn expand(re: &Regex, mode: Mode, replacement: &str, text: &[u8], m: (usize,
         Mode::Regex => {
             let rep = regex_replacement(replacement);
             let mut out = Vec::new();
-            if let Some(caps) = re.captures_at(&text[..m.1], m.0) {
-                caps.expand(rep.as_bytes(), &mut out);
+            if let Some(caps) = re.captures_at(text, m.0) {
+                if caps.get(0).is_some_and(|g| (g.start(), g.end()) == m) {
+                    caps.expand(rep.as_bytes(), &mut out);
+                    return out;
+                }
             }
-            out
+            replacement.as_bytes().to_vec()
         }
     }
 }
@@ -202,11 +230,11 @@ fn regex_replacement(rep: &str) -> String {
 
 /// Replace every match in `[lo, hi)`. Returns the new bytes for that range and the count.
 pub fn replace_all(re: &Regex, mode: Mode, replacement: &str, text: &[u8], lo: usize, hi: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::with_capacity(hi - lo);
+    let hi = hi.min(text.len());
+    let mut out = Vec::with_capacity(hi.saturating_sub(lo));
     let mut last = lo;
     let mut n = 0;
     let mut start = lo;
-    let hay = &text[..hi];
     let plain = match mode {
         Mode::Normal => Some(replacement.as_bytes().to_vec()),
         Mode::Extended => Some(unescape(replacement).into_bytes()),
@@ -214,8 +242,18 @@ pub fn replace_all(re: &Regex, mode: Mode, replacement: &str, text: &[u8], lo: u
     };
     let rep = regex_replacement(replacement);
     while start <= hi {
-        let Some(caps) = re.captures_at(hay, start) else { break };
+        let Some(caps) = re.captures_at(text, start) else { break };
         let m = caps.get(0).unwrap();
+        if m.start() > hi {
+            break;
+        }
+        if m.end() > hi {
+            if m.start() >= hi {
+                break;
+            }
+            start = next_char_boundary(text, m.start());
+            continue;
+        }
         out.extend_from_slice(&text[last..m.start()]);
         match &plain {
             Some(p) => out.extend_from_slice(p),
@@ -261,6 +299,28 @@ mod tests {
         let re = build(&query).unwrap();
         let t = b"cat Cats Cat";
         assert_eq!(count(&re, t, 0, t.len(), None).0, 1);
+    }
+
+    #[test]
+    fn expand_preserves_right_boundary_context() {
+        let re = build(&q(r"(foo)\B", Mode::Regex)).unwrap();
+        let t = b"foobar";
+        let m = find_forward(&re, t, 0, 0, t.len(), false).unwrap();
+        assert_eq!(m, (0, 3));
+        assert_eq!(expand(&re, Mode::Regex, r"[\1]", t, m), b"[foo]");
+    }
+
+    #[test]
+    fn selection_replace_respects_true_word_boundary() {
+        let mut query = q("cat", Mode::Normal);
+        query.whole_word = true;
+        let re = build(&query).unwrap();
+        // Selection [0..3] ("cat") inside "category" is NOT a whole word.
+        let (out, n) = replace_all(&re, Mode::Normal, "dog", b"category", 0, 3);
+        assert_eq!((out.as_slice(), n), (&b"cat"[..], 0));
+        // Selection [0..3] ("cat") inside "cat bird" IS a whole word.
+        let (out2, n2) = replace_all(&re, Mode::Normal, "dog", b"cat bird", 0, 3);
+        assert_eq!((out2.as_slice(), n2), (&b"dog"[..], 1));
     }
 
     #[test]

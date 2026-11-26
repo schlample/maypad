@@ -1,5 +1,6 @@
 ﻿//! Common file dialogs and a tiny modal text prompt.
 
+use crate::syntax::Syntax;
 use crate::win::{from_wide, path_from_wide, wide, wide_path};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use windows_sys::Win32::UI::Controls::EM_SETSEL;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const SAVE_FILTER: &str = "Markdown (*.md)\0*.md;*.markdown\0文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0";
-const OPEN_FILTER: &str = "所有文件 (*.*)\0*.*\0Markdown (*.md)\0*.md;*.markdown\0文本文件 (*.txt)\0*.txt\0\0";
+const SAVE_FILTER: &str = "Markdown (*.md)\0*.md;*.markdown\0文本文件 (*.txt)\0*.txt\0JSON (*.json;*.jsonc)\0*.json;*.jsonc;*.json5\0YAML (*.yaml;*.yml)\0*.yaml;*.yml\0TOML (*.toml)\0*.toml\0INI / 配置 (*.ini;*.conf;*.cfg;*.env)\0*.ini;*.conf;*.cfg;*.env;*.properties\0XML / HTML (*.xml;*.html)\0*.xml;*.html;*.htm;*.svg\0所有文件 (*.*)\0*.*\0\0";
+const OPEN_FILTER: &str = "所有文件 (*.*)\0*.*\0配置文件 (*.json;*.yaml;*.yml;*.toml;*.ini;*.conf;*.cfg;*.env;*.xml)\0*.json;*.jsonc;*.yaml;*.yml;*.toml;*.ini;*.conf;*.cfg;*.env;*.properties;*.xml;*.config\0Markdown (*.md)\0*.md;*.markdown\0文本文件 (*.txt)\0*.txt\0\0";
 
 pub fn open_files(owner: HWND, initial_dir: Option<&Path>) -> Vec<PathBuf> {
     let filter: Vec<u16> = OPEN_FILTER.encode_utf16().collect();
@@ -40,18 +41,27 @@ pub fn open_files(owner: HWND, initial_dir: Option<&Path>) -> Vec<PathBuf> {
     }
 }
 
-pub fn save_file(owner: HWND, default_name: &str, markdown: bool, initial_dir: Option<&Path>) -> Option<PathBuf> {
+pub fn save_file(owner: HWND, default_name: &str, syntax: Syntax, initial_dir: Option<&Path>) -> Option<PathBuf> {
     let filter: Vec<u16> = SAVE_FILTER.encode_utf16().collect();
     let mut buf = vec![0u16; 4096];
     let name: Vec<u16> = default_name.encode_utf16().take(4000).collect();
     buf[..name.len()].copy_from_slice(&name);
     let dir = initial_dir.map(wide_path);
-    let def_ext = wide(if markdown { "md" } else { "txt" });
+    let def_ext = wide(syntax.default_ext());
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
     ofn.lpstrFilter = filter.as_ptr();
-    ofn.nFilterIndex = if markdown { 1 } else { 2 };
+    ofn.nFilterIndex = match syntax {
+        Syntax::Markdown => 1,
+        Syntax::Plain => 2,
+        Syntax::Json => 3,
+        Syntax::Yaml => 4,
+        Syntax::Toml => 5,
+        Syntax::Ini => 6,
+        Syntax::Xml => 7,
+        Syntax::Shell | Syntax::Log => 8,
+    };
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrInitialDir = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
@@ -124,7 +134,7 @@ pub fn prompt(owner: HWND, hinst: HINSTANCE, font: HFONT, scale: impl Fn(i32) ->
             ..std::mem::zeroed()
         };
         RegisterClassExW(&wc);
-        let (w, h) = (scale(340), scale(150));
+        let (w, h) = (scale(340), scale(162));
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetWindowRect(owner, &mut r);
         let (x, y) = (r.left + (r.right - r.left - w) / 2, r.top + (r.bottom - r.top - h) / 3);
@@ -147,7 +157,15 @@ pub fn prompt(owner: HWND, hinst: HINSTANCE, font: HFONT, scale: impl Fn(i32) ->
         SetFocus(edit);
         SendMessageW(edit, EM_SETSEL, 0, -1);
         let mut msg: MSG = std::mem::zeroed();
-        while !PROMPT.with(|p| p.borrow().1) && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        while !PROMPT.with(|p| p.borrow().1) {
+            let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if ret <= 0 {
+                if ret == 0 {
+                    // Re-post WM_QUIT so the outer main loop exits instead of hanging headless.
+                    PostQuitMessage(msg.wParam as i32);
+                }
+                break;
+            }
             if msg.message == WM_KEYDOWN && (msg.wParam as u16 == VK_RETURN || msg.wParam as u16 == VK_ESCAPE) {
                 finish_prompt(dlg, msg.wParam as u16 == VK_RETURN);
                 continue;
@@ -158,9 +176,15 @@ pub fn prompt(owner: HWND, hinst: HINSTANCE, font: HFONT, scale: impl Fn(i32) ->
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        EnableWindow(owner, 1);
-        DestroyWindow(dlg);
-        SetForegroundWindow(owner);
+        if IsWindow(owner) != 0 {
+            EnableWindow(owner, 1);
+        }
+        if IsWindow(dlg) != 0 {
+            DestroyWindow(dlg);
+        }
+        if IsWindow(owner) != 0 {
+            SetForegroundWindow(owner);
+        }
         PROMPT.with(|p| p.borrow_mut().0.take())
     }
 }

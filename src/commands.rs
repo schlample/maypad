@@ -1,16 +1,19 @@
 //! Menus, keyboard shortcuts and command handlers.
 
-use crate::app::{eol_to_sci, file_title, is_markdown_path, App};
+use crate::app::{eol_to_sci, file_title, App, PERSIST_DELAY_MS, TIMER_PERSIST};
 use crate::clipboard::{self, ClipImage};
 use crate::dialogs;
 use crate::findbar as fb;
 use crate::images;
+use crate::mdview::ClickOutcome;
 use crate::sci;
 use crate::search;
 use crate::store::title_of;
+use crate::syntax::{self, Syntax};
 use crate::textio::{self, Encoding, Eol};
-use crate::win::{message_box, timestamp, wide};
+use crate::win::{file_mtime, message_box, timestamp, wide};
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{DragFinish, ShellExecuteW, HDROP};
@@ -50,17 +53,32 @@ pub const CMD_ZOOM_OUT: u32 = 153;
 pub const CMD_ZOOM_RESET: u32 = 154;
 pub const CMD_MARKDOWN: u32 = 155;
 pub const CMD_PREVIEW: u32 = 156;
+pub const CMD_WYSIWYG: u32 = 157;
 pub const CMD_ENC_UTF8: u32 = 160;
 pub const CMD_ENC_UTF8_BOM: u32 = 161;
 pub const CMD_ENC_UTF16LE: u32 = 162;
 pub const CMD_ENC_GBK: u32 = 163;
+pub const CMD_ENC_UTF16BE: u32 = 164;
 pub const CMD_EOL_CRLF: u32 = 165;
 pub const CMD_EOL_LF: u32 = 166;
 pub const CMD_ABOUT: u32 = 170;
+pub const CMD_SYN_PLAIN: u32 = 180;
+pub const CMD_SYN_MARKDOWN: u32 = 181;
+pub const CMD_SYN_JSON: u32 = 182;
+pub const CMD_SYN_INI: u32 = 183;
+pub const CMD_SYN_TOML: u32 = 184;
+pub const CMD_SYN_YAML: u32 = 185;
+pub const CMD_SYN_XML: u32 = 186;
+pub const CMD_SYN_SHELL: u32 = 187;
+pub const CMD_SYN_LOG: u32 = 188;
+pub const CMD_JSON_FORMAT: u32 = 190;
+pub const CMD_JSON_MINIFY: u32 = 191;
+pub const CMD_JSON_VALIDATE: u32 = 192;
 const CMD_DRAFT_BASE: u32 = 1000;
 const CMD_RECENT_BASE: u32 = 2000;
 const CMD_TRASH_BASE: u32 = 3000;
 const DYNAMIC_MAX: u32 = 100;
+const MAX_COUNT_SCAN_BYTES: usize = 16 << 20;
 
 pub struct Menus {
     pub bar: HMENU,
@@ -111,8 +129,8 @@ pub fn build_menu() -> Menus {
         sep(edit);
         item(edit, CMD_CUT, "剪切\tCtrl+X");
         item(edit, CMD_COPY, "复制\tCtrl+C");
-        item(edit, CMD_PASTE, "粘贴（图片自动保存）\tCtrl+V");
-        item(edit, CMD_PASTE_IMAGE, "粘贴为图片\tCtrl+Shift+V");
+        item(edit, CMD_PASTE, "粘贴（图片直显）\tCtrl+V");
+        item(edit, CMD_PASTE_IMAGE, "强制粘贴为图片\tCtrl+Shift+V");
         item(edit, CMD_SELECT_ALL, "全选\tCtrl+A");
         sep(edit);
         item(edit, CMD_DUP_LINE, "复制当前行\tCtrl+D");
@@ -121,6 +139,11 @@ pub fn build_menu() -> Menus {
         item(edit, CMD_LINE_DOWN, "下移行\tAlt+↓");
         sep(edit);
         item(edit, CMD_GOTO, "跳转到行…\tCtrl+G");
+        sep(edit);
+        let json_tools = sub(edit, "JSON 工具");
+        item(json_tools, CMD_JSON_FORMAT, "格式化 JSON\tCtrl+Shift+J");
+        item(json_tools, CMD_JSON_MINIFY, "压缩 JSON");
+        item(json_tools, CMD_JSON_VALIDATE, "校验 JSON 语法");
 
         let find = sub(bar, "查找(&S)");
         item(find, CMD_FIND, "查找\tCtrl+F");
@@ -130,6 +153,18 @@ pub fn build_menu() -> Menus {
 
         let view = sub(bar, "视图(&V)");
         item(view, CMD_MARKDOWN, "Markdown 模式\tCtrl+Shift+M");
+        let syntax_menu = sub(view, "语法格式");
+        item(syntax_menu, CMD_SYN_PLAIN, "纯文本");
+        item(syntax_menu, CMD_SYN_MARKDOWN, "Markdown\tCtrl+Shift+M");
+        sep(syntax_menu);
+        item(syntax_menu, CMD_SYN_JSON, "JSON / JSONC");
+        item(syntax_menu, CMD_SYN_YAML, "YAML");
+        item(syntax_menu, CMD_SYN_TOML, "TOML");
+        item(syntax_menu, CMD_SYN_INI, "INI / 配置 (.env / .conf)");
+        item(syntax_menu, CMD_SYN_XML, "XML / HTML");
+        item(syntax_menu, CMD_SYN_SHELL, "Shell / 脚本");
+        item(syntax_menu, CMD_SYN_LOG, "日志 (.log)");
+        item(view, CMD_WYSIWYG, "所见即所得预览\tCtrl+/");
         item(view, CMD_PREVIEW, "在浏览器中预览\tF12");
         sep(view);
         item(view, CMD_WRAP, "自动换行\tAlt+Z");
@@ -143,6 +178,7 @@ pub fn build_menu() -> Menus {
         item(enc, CMD_ENC_UTF8, "UTF-8");
         item(enc, CMD_ENC_UTF8_BOM, "UTF-8 BOM");
         item(enc, CMD_ENC_UTF16LE, "UTF-16 LE");
+        item(enc, CMD_ENC_UTF16BE, "UTF-16 BE");
         item(enc, CMD_ENC_GBK, "GBK");
         sep(enc);
         item(enc, CMD_EOL_CRLF, "换行 CRLF（Windows）");
@@ -173,6 +209,8 @@ pub fn build_accelerators() -> HACCEL {
         (CS, VK_TAB, CMD_PREV_TAB),
         (C, VK_NEXT, CMD_NEXT_TAB),
         (C, VK_PRIOR, CMD_PREV_TAB),
+        (C, k('A'), CMD_SELECT_ALL),
+        (C, k('X'), CMD_CUT),
         (C, k('V'), CMD_PASTE),
         (S, VK_INSERT, CMD_PASTE),
         (CS, k('V'), CMD_PASTE_IMAGE),
@@ -193,6 +231,8 @@ pub fn build_accelerators() -> HACCEL {
         (C, k('0'), CMD_ZOOM_RESET),
         (C, VK_NUMPAD0, CMD_ZOOM_RESET),
         (CS, k('M'), CMD_MARKDOWN),
+        (CS, k('J'), CMD_JSON_FORMAT),
+        (C, VK_OEM_2, CMD_WYSIWYG),
         (V, VK_F12, CMD_PREVIEW),
     ];
     let accels: Vec<ACCEL> = table.iter().map(|(f, key, cmd)| ACCEL { fVirt: *f, key: *key, cmd: *cmd as u16 }).collect();
@@ -262,7 +302,7 @@ impl App {
             }
             CMD_CUT => {
                 if !self.forward_to_focus(WM_CUT) {
-                    self.sci.call(sci::SCI_CUT, 0, 0);
+                    self.cut_editor();
                 }
             }
             CMD_COPY => {
@@ -273,6 +313,8 @@ impl App {
             CMD_SELECT_ALL => {
                 if !self.forward_to_focus(windows_sys::Win32::UI::Controls::EM_SETSEL) {
                     self.sci.call(sci::SCI_SELECTALL, 0, 0);
+                    self.on_caret_moved();
+                    unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
                 }
             }
             CMD_PASTE => self.paste(false),
@@ -280,9 +322,7 @@ impl App {
             CMD_DUP_LINE if self.editor_focused() => {
                 self.sci.call(sci::SCI_LINEDUPLICATE, 0, 0);
             }
-            CMD_DEL_LINE if self.editor_focused() => {
-                self.sci.call(sci::SCI_LINEDELETE, 0, 0);
-            }
+            CMD_DEL_LINE if self.editor_focused() => self.delete_current_line(),
             CMD_LINE_UP if self.editor_focused() => {
                 self.sci.call(sci::SCI_MOVESELECTEDLINESUP, 0, 0);
             }
@@ -299,11 +339,13 @@ impl App {
             CMD_WRAP => {
                 self.session.wrap = !self.session.wrap;
                 self.apply_view_settings();
+                self.sync_md_view();
                 self.save_session();
             }
             CMD_LINE_NUMBERS => {
                 self.session.line_numbers = !self.session.line_numbers;
                 self.update_line_number_margin();
+                self.sync_md_view();
                 self.save_session();
             }
             CMD_ZOOM_IN | CMD_ZOOM_OUT | CMD_ZOOM_RESET => {
@@ -314,16 +356,32 @@ impl App {
                 };
                 self.session.zoom = self.sci.call(sci::SCI_GETZOOM, 0, 0) as i32;
                 self.update_line_number_margin();
+                self.sync_md_view();
+                unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
                 self.save_session();
             }
             CMD_MARKDOWN => {
-                let on = !self.docs[self.active].markdown;
+                let on = !self.docs[self.active].is_markdown();
                 self.set_markdown(on);
             }
+            CMD_SYN_PLAIN => self.switch_syntax(Syntax::Plain),
+            CMD_SYN_MARKDOWN => self.switch_syntax(Syntax::Markdown),
+            CMD_SYN_JSON => self.switch_syntax(Syntax::Json),
+            CMD_SYN_INI => self.switch_syntax(Syntax::Ini),
+            CMD_SYN_TOML => self.switch_syntax(Syntax::Toml),
+            CMD_SYN_YAML => self.switch_syntax(Syntax::Yaml),
+            CMD_SYN_XML => self.switch_syntax(Syntax::Xml),
+            CMD_SYN_SHELL => self.switch_syntax(Syntax::Shell),
+            CMD_SYN_LOG => self.switch_syntax(Syntax::Log),
+            CMD_JSON_FORMAT => self.json_transform(true),
+            CMD_JSON_MINIFY => self.json_transform(false),
+            CMD_JSON_VALIDATE => self.json_validate(),
+            CMD_WYSIWYG => self.toggle_wysiwyg(),
             CMD_PREVIEW => self.open_preview(),
             CMD_ENC_UTF8 => self.set_encoding(Encoding::Utf8),
             CMD_ENC_UTF8_BOM => self.set_encoding(Encoding::Utf8Bom),
             CMD_ENC_UTF16LE => self.set_encoding(Encoding::Utf16Le),
+            CMD_ENC_UTF16BE => self.set_encoding(Encoding::Utf16Be),
             CMD_ENC_GBK => self.set_encoding(Encoding::Gbk),
             CMD_EOL_CRLF => self.set_eol(Eol::Crlf),
             CMD_EOL_LF => self.set_eol(Eol::Lf),
@@ -331,7 +389,7 @@ impl App {
                 message_box(
                     self.hwnd,
                     &format!(
-                        "MyPad {}\n\n轻量文本 / Markdown 草稿本。\n关闭不用保存，草稿自动保留；Ctrl+V 直接粘贴截图。\n\n数据目录：{}\n\n编辑组件：Scintilla",
+                        "MyPad {}\n\n轻量文本 / Typora 式实时预览 Markdown 草稿本。\n关闭不用保存，草稿自动保留；Ctrl+V 截图直接内联显示图片。\nCtrl+/ 可随时切换实时预览与 Markdown 源码。\n\n数据目录：{}\n\n编辑组件：Scintilla",
                         env!("CARGO_PKG_VERSION"),
                         self.store.root.display()
                     ),
@@ -398,17 +456,123 @@ impl App {
             let check = |id: u32, on: bool| unsafe {
                 CheckMenuItem(self.menus.bar, id, MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED });
             };
-            check(CMD_MARKDOWN, d.markdown);
+            let is_md = d.is_markdown();
+            let syn = d.syntax;
+            check(CMD_MARKDOWN, is_md);
+            check(CMD_SYN_PLAIN, syn == Syntax::Plain);
+            check(CMD_SYN_MARKDOWN, syn == Syntax::Markdown);
+            check(CMD_SYN_JSON, syn == Syntax::Json);
+            check(CMD_SYN_INI, syn == Syntax::Ini);
+            check(CMD_SYN_TOML, syn == Syntax::Toml);
+            check(CMD_SYN_YAML, syn == Syntax::Yaml);
+            check(CMD_SYN_XML, syn == Syntax::Xml);
+            check(CMD_SYN_SHELL, syn == Syntax::Shell);
+            check(CMD_SYN_LOG, syn == Syntax::Log);
+            check(CMD_WYSIWYG, self.session.wysiwyg);
             check(CMD_WRAP, self.session.wrap);
             check(CMD_LINE_NUMBERS, self.session.line_numbers);
             check(CMD_ENC_UTF8, d.encoding == Encoding::Utf8);
             check(CMD_ENC_UTF8_BOM, d.encoding == Encoding::Utf8Bom);
             check(CMD_ENC_UTF16LE, d.encoding == Encoding::Utf16Le);
+            check(CMD_ENC_UTF16BE, d.encoding == Encoding::Utf16Be);
             check(CMD_ENC_GBK, d.encoding == Encoding::Gbk);
             check(CMD_EOL_CRLF, d.eol == Eol::Crlf);
             check(CMD_EOL_LF, d.eol == Eol::Lf);
             let draft = d.is_draft();
-            unsafe { EnableMenuItem(self.menus.bar, CMD_DELETE_DRAFT, MF_BYCOMMAND | if draft { MF_ENABLED } else { MF_GRAYED }) };
+            unsafe {
+                EnableMenuItem(self.menus.bar, CMD_DELETE_DRAFT, MF_BYCOMMAND | if draft { MF_ENABLED } else { MF_GRAYED });
+                EnableMenuItem(self.menus.bar, CMD_WYSIWYG, MF_BYCOMMAND | if is_md { MF_ENABLED } else { MF_GRAYED });
+            }
+        }
+    }
+
+    pub fn show_editor_context_menu(&mut self, screen_x: i32, screen_y: i32) {
+        unsafe {
+            let m = CreatePopupMenu();
+            if m.is_null() {
+                return;
+            }
+            let (sel_a, sel_b) = self.sci.selection();
+            let has_sel = sel_b > sel_a;
+            let md = self.docs.get(self.active).is_some_and(|d| d.is_markdown());
+            let is_json = self.docs.get(self.active).is_some_and(|d| d.syntax == Syntax::Json);
+            item(m, CMD_UNDO, "撤销\tCtrl+Z");
+            item(m, CMD_REDO, "重做\tCtrl+Y");
+            sep(m);
+            item(m, CMD_CUT, "剪切\tCtrl+X");
+            item(m, CMD_COPY, "复制\tCtrl+C");
+            item(m, CMD_PASTE, "粘贴（图片直显）\tCtrl+V");
+            item(m, CMD_PASTE_IMAGE, "强制粘贴为图片\tCtrl+Shift+V");
+            item(m, CMD_SELECT_ALL, "全选\tCtrl+A");
+            if !has_sel {
+                EnableMenuItem(m, CMD_CUT, MF_BYCOMMAND | MF_GRAYED);
+                EnableMenuItem(m, CMD_COPY, MF_BYCOMMAND | MF_GRAYED);
+            }
+            sep(m);
+            item(m, CMD_WYSIWYG, "所见即所得预览\tCtrl+/");
+            item(m, CMD_PREVIEW, "在浏览器中预览\tF12");
+            CheckMenuItem(m, CMD_WYSIWYG, MF_BYCOMMAND | if self.session.wysiwyg { MF_CHECKED } else { MF_UNCHECKED });
+            if !md {
+                EnableMenuItem(m, CMD_WYSIWYG, MF_BYCOMMAND | MF_GRAYED);
+            }
+            if is_json {
+                sep(m);
+                item(m, CMD_JSON_FORMAT, "格式化 JSON\tCtrl+Shift+J");
+                item(m, CMD_JSON_VALIDATE, "校验 JSON 语法");
+            }
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_x, screen_y, 0, self.hwnd, std::ptr::null());
+            DestroyMenu(m);
+            if cmd > 0 {
+                self.on_command(cmd as u32);
+            }
+        }
+    }
+
+    pub fn show_tab_context_menu(&mut self, tab_idx: usize, screen_x: i32, screen_y: i32) {
+        if tab_idx >= self.docs.len() {
+            return;
+        }
+        const T_CLOSE: u32 = 1;
+        const T_CLOSE_OTHERS: u32 = 2;
+        const T_REOPEN: u32 = 3;
+        const T_SAVE_AS: u32 = 4;
+        const T_DEL_DRAFT: u32 = 5;
+        unsafe {
+            let m = CreatePopupMenu();
+            if m.is_null() {
+                return;
+            }
+            let is_draft = self.docs[tab_idx].is_draft();
+            item(m, T_CLOSE, "关闭标签\tCtrl+W");
+            item(m, T_CLOSE_OTHERS, "关闭其他标签");
+            if self.docs.len() <= 1 {
+                EnableMenuItem(m, T_CLOSE_OTHERS, MF_BYCOMMAND | MF_GRAYED);
+            }
+            item(m, T_REOPEN, "重新打开已关闭标签\tCtrl+Shift+T");
+            if self.session.closed.is_empty() {
+                EnableMenuItem(m, T_REOPEN, MF_BYCOMMAND | MF_GRAYED);
+            }
+            sep(m);
+            item(m, T_SAVE_AS, "另存为…\tCtrl+Shift+S");
+            if is_draft {
+                item(m, T_DEL_DRAFT, "删除此草稿（移入回收站）");
+            }
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_x, screen_y, 0, self.hwnd, std::ptr::null()) as u32;
+            DestroyMenu(m);
+            match cmd {
+                T_CLOSE => self.close_tab(tab_idx),
+                T_CLOSE_OTHERS => self.close_other_tabs(tab_idx),
+                T_REOPEN => self.reopen_closed(),
+                T_SAVE_AS => {
+                    self.activate(tab_idx);
+                    self.save(true);
+                }
+                T_DEL_DRAFT => {
+                    self.activate(tab_idx);
+                    self.delete_active_draft();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -418,22 +582,132 @@ impl App {
         unsafe { ShellExecuteW(self.hwnd, op.as_ptr(), f.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
     }
 
+    fn shell_open_url(&self, url: &str) {
+        let op = wide("open");
+        let u = wide(url);
+        unsafe { ShellExecuteW(self.hwnd, op.as_ptr(), u.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    }
+
+    pub fn on_editor_mouse(&mut self, x: i32, y: i32, double_click: bool, ctrl_down: bool, shift_down: bool) -> bool {
+        if !self.is_wysiwyg_active() {
+            return false;
+        }
+        match self.mdview.on_mouse_click(&self.sci, x, y, double_click, ctrl_down, shift_down) {
+            ClickOutcome::None => false,
+            ClickOutcome::Handled => {
+                unsafe {
+                    SetFocus(self.sci.hwnd);
+                    InvalidateRect(self.sci.hwnd, std::ptr::null(), 0);
+                }
+                self.on_caret_moved();
+                true
+            }
+            ClickOutcome::OpenPath(p) => {
+                self.shell_open(&p);
+                true
+            }
+            ClickOutcome::OpenUrl(u) => {
+                self.shell_open_url(&u);
+                true
+            }
+        }
+    }
+
+    pub fn on_editor_drag_select(&mut self, y: i32) {
+        if self.is_wysiwyg_active() && self.mdview.snap_drag_selection(&self.sci, y) {
+            self.on_caret_moved();
+            unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+        }
+    }
+
+    pub fn delete_editor_selection(&mut self) -> bool {
+        if self.sci.delete_selection() {
+            self.sync_md_view();
+            self.restyle();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cut_editor(&mut self) {
+        if !self.sci.selection_empty() {
+            self.sci.call(sci::SCI_COPY, 0, 0);
+            self.delete_editor_selection();
+        }
+    }
+
+    fn delete_current_line(&mut self) {
+        let caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+        let line = self.sci.line_from_pos(caret);
+        let line_count = self.sci.call(sci::SCI_GETLINECOUNT, 0, 0).max(1) as usize;
+        let len = self.sci.len();
+        let (start, end) = if line + 1 < line_count {
+            (self.sci.pos_from_line(line), self.sci.pos_from_line(line + 1))
+        } else if line > 0 {
+            (self.sci.line_end_pos(line - 1), len)
+        } else {
+            (0, len)
+        };
+        if end > start {
+            self.sci.call(sci::SCI_BEGINUNDOACTION, 0, 0);
+            self.sci.call(sci::SCI_DELETERANGE, start, (end - start) as isize);
+            self.sci.call(sci::SCI_ENDUNDOACTION, 0, 0);
+            self.sync_md_view();
+            self.restyle();
+        }
+    }
+
+    pub fn on_editor_delete_key(&mut self, backspace: bool, shift_cut: bool) -> bool {
+        if !backspace && shift_cut {
+            if !self.sci.selection_empty() {
+                self.cut_editor();
+                return true;
+            }
+            return false;
+        }
+        if !self.sci.selection_empty() {
+            return self.delete_editor_selection();
+        }
+        if !self.is_wysiwyg_active() {
+            return false;
+        }
+        if self.mdview.handle_atomic_delete(&self.sci, backspace) {
+            self.sync_md_view();
+            self.restyle();
+            true
+        } else {
+            false
+        }
+    }
+
     // ----- paste / drop images -------------------------------------------------
+
+    fn paste_text_into_editor(&mut self) {
+        if !self.sci.selection_empty() {
+            self.sci.call(sci::SCI_BEGINUNDOACTION, 0, 0);
+            self.sci.delete_selection();
+            self.sci.call(sci::SCI_PASTE, 0, 0);
+            self.sci.call(sci::SCI_ENDUNDOACTION, 0, 0);
+            self.sync_md_view();
+            self.restyle();
+        } else {
+            self.sci.call(sci::SCI_PASTE, 0, 0);
+        }
+    }
 
     fn paste(&mut self, force_image: bool) {
         if self.forward_to_focus(WM_PASTE) {
             return;
         }
-        if !force_image && clipboard::has_text() {
-            self.sci.call(sci::SCI_PASTE, 0, 0);
+        if !force_image && !clipboard::has_image_files(self.hwnd) && clipboard::has_nonempty_text(self.hwnd) {
+            self.paste_text_into_editor();
             return;
         }
         match clipboard::read_image(self.hwnd) {
             Some(img) => self.insert_images(img),
             None if force_image => self.set_status("剪贴板中没有图片"),
-            None => {
-                self.sci.call(sci::SCI_PASTE, 0, 0);
-            }
+            None => self.paste_text_into_editor(),
         }
     }
 
@@ -463,12 +737,6 @@ impl App {
                     std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
                     names.push(name);
                 }
-                ClipImage::Dib(dib) => {
-                    let png = images::dib_to_png(&dib)?;
-                    let name = images::unique_name(&dir, &stamp, "png");
-                    std::fs::write(dir.join(&name), png).map_err(|e| e.to_string())?;
-                    names.push(name);
-                }
                 ClipImage::Files(files) => {
                     for f in files {
                         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
@@ -494,15 +762,26 @@ impl App {
             Eol::Cr => "\r",
         };
         let links: Vec<String> = names.iter().map(|n| images::image_link(&prefix, n)).collect();
+        self.sci.call(sci::SCI_BEGINUNDOACTION, 0, 0);
+        self.sci.delete_selection();
         self.sci.replace_sel(links.join(eol).as_bytes());
-        let switched = !self.docs[self.active].markdown;
+        self.sci.call(sci::SCI_ENDUNDOACTION, 0, 0);
+        let switched = !self.docs[self.active].is_markdown();
         if switched {
             self.set_markdown(true);
+        } else {
+            self.sync_md_view();
+            self.restyle();
         }
+        self.prev_caret_pos = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+        self.prev_caret_line = self.sci.line_from_pos(self.prev_caret_pos);
+        self.prev_anchor = self.sci.call(sci::SCI_GETANCHOR, 0, 0) as usize;
+        self.sci.call(sci::SCI_SCROLLCARET, 0, 0);
+        unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
         self.set_status(&format!(
-            "已保存图片到 {}{}",
+            "已插入图片（自动保存至 {}）{}",
             dir.join(names.last().map(String::as_str).unwrap_or("")).display(),
-            if switched { "，已切换为 Markdown 模式" } else { "" }
+            if switched { "，已切换为 Markdown 实时预览" } else { "" }
         ));
     }
 
@@ -563,15 +842,18 @@ impl App {
         self.loading = true;
         self.sci.call(sci::SCI_SETSAVEPOINT, 0, 0);
         self.loading = false;
-        let id = {
+        let (id, preview) = {
             let d = &mut self.docs[self.active];
             d.encoding = enc;
             d.modified = false;
             d.dirty = false;
-            d.mtime = crate::win::file_mtime(path);
-            d.id.clone()
+            d.mtime = file_mtime(path);
+            (d.id.clone(), d.preview)
         };
         self.writer.remove(&self.store.backup_file(&id));
+        if preview {
+            self.write_preview(text.as_bytes());
+        }
         self.set_status(&format!("已保存 {}", path.display()));
         self.refresh_chrome();
         self.save_session();
@@ -579,60 +861,104 @@ impl App {
     }
 
     fn save_as(&mut self) {
-        let (default_name, markdown, old_path, id) = {
+        let (default_name, syntax, old_path, id) = {
             let d = &self.docs[self.active];
-            let ext = if d.markdown { "md" } else { "txt" };
+            let ext = d.syntax.default_ext();
             let name = match &d.path {
                 Some(p) => file_title(p),
                 None => format!("{}.{ext}", dialogs::safe_file_name(&title_of(&self.sci.text()))),
             };
-            (name, d.markdown, d.path.clone(), d.id.clone())
+            (name, d.syntax, d.path.clone(), d.id.clone())
         };
-        let dir = old_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).or_else(|| self.session.recent_files.first().and_then(|p| p.parent()).map(Path::to_path_buf));
-        let Some(path) = dialogs::save_file(self.hwnd, &default_name, markdown, dir.as_deref()) else { return };
-        // Move pasted images next to the new file and rewrite their links.
+        let dir = old_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.session.recent_files.first().and_then(|p| p.parent()).map(Path::to_path_buf));
+        let Some(path) = dialogs::save_file(self.hwnd, &default_name, syntax, dir.as_deref()) else { return };
+
+        // Flush any queued draft writes before migrating assets or moving the draft folder.
+        unsafe { KillTimer(self.hwnd, TIMER_PERSIST) };
+        self.persist_active();
+        self.writer.finish_pending();
+
         let (old_base, old_prefix) = match &old_path {
             None => (self.store.draft_dir(&id), "assets".to_string()),
             Some(p) => (p.parent().unwrap_or(Path::new(".")).to_path_buf(), images::assets_dir_name(p)),
         };
         let new_base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let text = String::from_utf8_lossy(&self.sci.text()).into_owned();
-        match images::migrate_assets(&text, &old_base, &old_prefix, &new_base, &images::assets_dir_name(&path)) {
-            Ok(new_text) if new_text != text => {
-                let caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
-                self.sci.call(sci::SCI_BEGINUNDOACTION, 0, 0);
-                self.sci.replace_range(0, self.sci.len(), new_text.as_bytes());
-                self.sci.call(sci::SCI_ENDUNDOACTION, 0, 0);
-                let c = caret.min(self.sci.len());
-                self.sci.set_sel(c, c);
-            }
-            Ok(_) => {}
+        let migrated_text = match images::migrate_assets(&text, &old_base, &old_prefix, &new_base, &images::assets_dir_name(&path)) {
+            Ok(new_text) => new_text,
             Err(e) => {
-                message_box(self.hwnd, &format!("复制图片失败：{e}\n文件仍会保存，但图片链接可能失效。"), MB_ICONWARNING);
+                if message_box(self.hwnd, &format!("复制图片资源失败：{e}\n\n是否仍继续保存文本？"), MB_YESNO | MB_ICONWARNING) != IDYES {
+                    return;
+                }
+                text.clone()
+            }
+        };
+
+        let was_draft = old_path.is_none();
+        let mut enc = if was_draft { Encoding::Utf8 } else { self.docs[self.active].encoding };
+        let (mut bytes, lossy) = textio::encode(&migrated_text, enc);
+        if lossy {
+            let r = message_box(self.hwnd, "部分字符无法用 GBK 表示。\n\n是否改用 UTF-8 保存？（选“否”会把这些字符替换掉）", MB_YESNOCANCEL | MB_ICONWARNING);
+            if r == IDCANCEL {
+                return;
+            }
+            if r == IDYES {
+                enc = Encoding::Utf8;
+                bytes = textio::encode(&migrated_text, enc).0;
             }
         }
-        let was_draft = old_path.is_none();
-        {
+        if let Err(e) = textio::atomic_write(&path, &bytes) {
+            message_box(self.hwnd, &format!("保存失败：{}\n\n{e}\n\n内容仍保留在 MyPad 中，不会丢失。", path.display()), MB_ICONERROR);
+            return;
+        }
+
+        // Disk write succeeded: now commit buffer & document state atomically.
+        if migrated_text != text {
+            let caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+            self.sci.call(sci::SCI_BEGINUNDOACTION, 0, 0);
+            self.sci.replace_range(0, self.sci.len(), migrated_text.as_bytes());
+            self.sci.call(sci::SCI_ENDUNDOACTION, 0, 0);
+            let c = caret.min(self.sci.len());
+            self.sci.set_sel(c, c);
+        }
+        self.loading = true;
+        self.sci.call(sci::SCI_SETSAVEPOINT, 0, 0);
+        self.loading = false;
+
+        let preview = {
             let d = &mut self.docs[self.active];
             d.path = Some(path.clone());
             d.title = file_title(&path);
-            d.markdown = is_markdown_path(&path) || (d.markdown && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")));
-            if was_draft {
-                d.encoding = Encoding::Utf8;
+            let by_path = Syntax::from_path(&path);
+            if by_path != Syntax::Plain {
+                d.syntax = by_path;
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
+                d.syntax = Syntax::Plain;
             }
+            d.encoding = enc;
+            d.modified = false;
+            d.dirty = false;
+            d.mtime = file_mtime(&path);
+            d.preview
+        };
+        self.writer.remove(&self.store.backup_file(&id));
+        if preview {
+            self.write_preview(migrated_text.as_bytes());
         }
-        if self.write_file(&path) {
-            self.add_recent(&path);
-            if was_draft {
-                // The file now owns the content; keep the old draft in the trash just in case.
-                let _ = self.store.move_to_trash(&id);
-            }
-            self.restyle();
-        } else if was_draft {
-            let d = &mut self.docs[self.active];
-            d.path = None;
-            d.title = title_of(&self.sci.text());
+        self.add_recent(&path);
+        if was_draft {
+            unsafe { KillTimer(self.hwnd, TIMER_PERSIST) };
+            self.writer.finish_pending();
+            let _ = self.store.move_to_trash(&id);
         }
+        self.sync_md_view();
+        self.apply_syntax_view();
+        self.restyle();
+        self.set_status(&format!("已保存 {}", path.display()));
         self.refresh_chrome();
         self.save_session();
     }
@@ -644,6 +970,7 @@ impl App {
             if d.path.is_some() {
                 d.modified = true;
                 d.dirty = true;
+                unsafe { SetTimer(self.hwnd, TIMER_PERSIST, PERSIST_DELAY_MS, None) };
             }
             self.set_status(&format!("保存时将使用 {}", enc.label()));
             self.refresh_chrome();
@@ -658,6 +985,60 @@ impl App {
         self.docs[self.active].eol = eol;
         self.refresh_chrome();
         self.save_session();
+    }
+
+    fn switch_syntax(&mut self, syntax: Syntax) {
+        self.set_syntax(syntax);
+        self.set_status(&format!("已切换语法格式：{}", syntax.label()));
+    }
+
+    fn jump_to_line_col(&self, line_1: usize, col_1: usize) {
+        let lines = self.sci.call(sci::SCI_GETLINECOUNT, 0, 0).max(1) as usize;
+        let line = line_1.clamp(1, lines) - 1;
+        let ls = self.sci.pos_from_line(line);
+        let le = self.sci.line_end_pos(line);
+        let pos = (ls + col_1.saturating_sub(1)).min(le);
+        self.sci.set_sel(pos, pos);
+        self.sci.call(sci::SCI_SCROLLCARET, 0, 0);
+    }
+
+    fn json_transform(&mut self, pretty: bool) {
+        let raw = String::from_utf8_lossy(&self.sci.text()).into_owned();
+        match syntax::format_json(&raw, pretty) {
+            Ok(out) => {
+                let eol = match self.docs[self.active].eol {
+                    Eol::Crlf => "\r\n",
+                    Eol::Lf => "\n",
+                    Eol::Cr => "\r",
+                };
+                let normalized = if eol == "\n" { out } else { out.replace('\n', eol) };
+                self.sci.call(sci::SCI_BEGINUNDOACTION, 0, 0);
+                self.sci.replace_range(0, self.sci.len(), normalized.as_bytes());
+                self.sci.set_sel(0, 0);
+                self.sci.call(sci::SCI_ENDUNDOACTION, 0, 0);
+                if self.docs[self.active].syntax != Syntax::Json {
+                    self.set_syntax(Syntax::Json);
+                } else {
+                    self.restyle();
+                }
+                self.set_status(if pretty { "已格式化 JSON（Ctrl+Z 可撤销）" } else { "已压缩 JSON（Ctrl+Z 可撤销）" });
+            }
+            Err((line, col, msg)) => {
+                self.jump_to_line_col(line, col);
+                self.set_status(&format!("JSON 语法错误（第 {line} 行，第 {col} 列）：{msg}"));
+            }
+        }
+    }
+
+    fn json_validate(&mut self) {
+        let raw = String::from_utf8_lossy(&self.sci.text()).into_owned();
+        match syntax::validate_json(&raw) {
+            Ok(()) => self.set_status("JSON 语法校验通过"),
+            Err((line, col, msg)) => {
+                self.jump_to_line_col(line, col);
+                self.set_status(&format!("JSON 语法错误（第 {line} 行，第 {col} 列）：{msg}"));
+            }
+        }
     }
 
     fn goto_line(&mut self) {
@@ -693,8 +1074,16 @@ impl App {
             return None;
         }
         let q = self.find.query();
+        if let Some((cached_q, cached_re)) = &self.cached_regex {
+            if cached_q == &q {
+                return Some((cached_re.clone(), q));
+            }
+        }
         match search::build(&q) {
-            Ok(re) => Some((re, q)),
+            Ok(re) => {
+                self.cached_regex = Some((q.clone(), re.clone()));
+                Some((re, q))
+            }
             Err(e) => {
                 self.set_status(&e);
                 None
@@ -709,10 +1098,14 @@ impl App {
         let sel = self.sci.selection();
         match search::find_wrapping(&re, text, sel, 0, len, forward) {
             Some(((a, b), wrapped)) => {
-                let (n, idx) = search::count(&re, text, 0, len, Some(a));
+                let pos = if len <= MAX_COUNT_SCAN_BYTES {
+                    let (n, idx) = search::count(&re, text, 0, len, Some(a));
+                    idx.map(|i| format!("第 {i} / {n} 个")).unwrap_or_else(|| format!("共 {n} 个"))
+                } else {
+                    "已定位匹配".to_string()
+                };
                 self.sci.set_sel(a, b);
                 self.sci.call(sci::SCI_SCROLLCARET, 0, 0);
-                let pos = idx.map(|i| format!("第 {i} / {n} 个")).unwrap_or_else(|| format!("共 {n} 个"));
                 self.set_status(&format!("{pos}{}", if wrapped { "（已回绕）" } else { "" }));
             }
             None => self.set_status(&format!("找不到“{}”", q.pattern)),
@@ -752,13 +1145,18 @@ impl App {
         self.set_status(&format!("已替换 {n} 处（Ctrl+Z 可一次撤销）"));
     }
 
-    /// Keyboard handling before accelerators. Returns true when consumed.
+    /// Keyboard handling before accelerators and `TranslateMessage`. Returns true when consumed.
     pub fn pre_translate(&mut self, msg: &MSG) -> bool {
         if msg.message != WM_KEYDOWN {
             return false;
         }
         let key = msg.wParam as u16;
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+        if msg.hwnd == self.sci.hwnd && !alt && (key == VK_BACK || key == VK_DELETE) && self.on_editor_delete_key(key == VK_BACK, shift && !ctrl) {
+            return true;
+        }
         if msg.hwnd == self.find.find_edit && key == VK_RETURN {
             self.find_step(!shift);
             return true;

@@ -9,16 +9,56 @@ use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
 pub enum ClipImage {
-    /// Encoded PNG bytes (registered "PNG" format used by browsers / Office).
+    /// Encoded PNG bytes (registered "PNG" format used by browsers / Office / converted DIB).
     Png(Vec<u8>),
-    /// Packed DIB that still needs conversion.
-    Dib(Vec<u8>),
     /// Image files copied in Explorer.
     Files(Vec<PathBuf>),
 }
 
-pub fn has_text() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) != 0 }
+/// True when `CF_UNICODETEXT` is available AND contains at least one character.
+/// Prevents Electron/chat apps that place an empty `CF_UNICODETEXT` alongside
+/// copied screenshots from shadowing image paste on `Ctrl+V`.
+pub fn has_nonempty_text(hwnd: HWND) -> bool {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
+            return false;
+        }
+        let has_img = IsClipboardFormatAvailable(png_format()) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5 as u32) != 0
+            || IsClipboardFormatAvailable(CF_DIB as u32) != 0;
+        if !has_img {
+            return true;
+        }
+        if OpenClipboard(hwnd) == 0 {
+            return true;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT as u32);
+        let non_empty = if h.is_null() {
+            false
+        } else {
+            let p = GlobalLock(h) as *const u16;
+            let ok = !p.is_null() && GlobalSize(h) >= 2 && *p != 0;
+            if !p.is_null() {
+                GlobalUnlock(h);
+            }
+            ok
+        };
+        CloseClipboard();
+        non_empty
+    }
+}
+
+/// True when Explorer image files (`CF_HDROP`) are on the clipboard.
+pub fn has_image_files(hwnd: HWND) -> bool {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 || OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        let h = GetClipboardData(CF_HDROP as u32);
+        let ok = !h.is_null() && drop_files(h as HDROP).iter().any(|p| crate::images::is_image_path(p));
+        CloseClipboard();
+        ok
+    }
 }
 
 fn png_format() -> u32 {
@@ -60,19 +100,30 @@ pub fn read_image(hwnd: HWND) -> Option<ClipImage> {
         if OpenClipboard(hwnd) == 0 {
             return None;
         }
-        let png = png_format();
-        let result = if IsClipboardFormatAvailable(png) != 0 {
-            read_global(png).map(ClipImage::Png)
-        } else if IsClipboardFormatAvailable(CF_DIBV5 as u32) != 0 {
-            read_global(CF_DIBV5 as u32).map(ClipImage::Dib)
-        } else if IsClipboardFormatAvailable(CF_DIB as u32) != 0 {
-            read_global(CF_DIB as u32).map(ClipImage::Dib)
-        } else if IsClipboardFormatAvailable(CF_HDROP as u32) != 0 {
-            let h = GetClipboardData(CF_HDROP as u32);
-            let files: Vec<PathBuf> = if h.is_null() { Vec::new() } else { drop_files(h as HDROP) };
-            let images: Vec<PathBuf> = files.into_iter().filter(|p| crate::images::is_image_path(p)).collect();
-            (!images.is_empty()).then_some(ClipImage::Files(images))
-        } else {
+        let result = 'pick: {
+            let png = png_format();
+            if IsClipboardFormatAvailable(png) != 0 {
+                if let Some(bytes) = read_global(png).filter(|b| b.starts_with(&[0x89, b'P', b'N', b'G'])) {
+                    break 'pick Some(ClipImage::Png(bytes));
+                }
+            }
+            for fmt in [CF_DIBV5 as u32, CF_DIB as u32] {
+                if IsClipboardFormatAvailable(fmt) != 0 {
+                    if let Some(dib) = read_global(fmt) {
+                        if let Ok(png_bytes) = crate::images::dib_to_png(&dib) {
+                            break 'pick Some(ClipImage::Png(png_bytes));
+                        }
+                    }
+                }
+            }
+            if IsClipboardFormatAvailable(CF_HDROP as u32) != 0 {
+                let h = GetClipboardData(CF_HDROP as u32);
+                let files: Vec<PathBuf> = if h.is_null() { Vec::new() } else { drop_files(h as HDROP) };
+                let images: Vec<PathBuf> = files.into_iter().filter(|p| crate::images::is_image_path(p)).collect();
+                if !images.is_empty() {
+                    break 'pick Some(ClipImage::Files(images));
+                }
+            }
             None
         };
         CloseClipboard();
