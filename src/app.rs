@@ -4,7 +4,7 @@ use crate::findbar::FindBar;
 use crate::mdstyle;
 use crate::mdview::MdView;
 use crate::sci::{self, rgb, Sci};
-use crate::store::{title_of, Session, Store, TabState, Writer};
+use crate::store::{title_of, HighlightMark, Session, Store, TabState, Writer};
 use crate::syntax::{self, Syntax};
 use crate::textio::{self, Encoding, Eol};
 use crate::ui::UiState;
@@ -21,6 +21,15 @@ const MAX_OPEN_BYTES: u64 = 256 << 20;
 const MAX_CLOSED: usize = 50;
 const MAX_RECENT: usize = 15;
 const MAX_INLINE_IMG_SCAN_BYTES: usize = 4 << 20;
+
+pub const MARK_COLORS: [isize; 5] = [
+    rgb(0xfd, 0xe0, 0x47), // Yellow
+    rgb(0x86, 0xef, 0xac), // Green
+    rgb(0x93, 0xc5, 0xfd), // Blue
+    rgb(0xf9, 0xa8, 0xd4), // Pink
+    rgb(0xfd, 0xba, 0x74), // Orange
+];
+pub const MARK_NAMES: [&str; 6] = ["黄色", "绿色", "蓝色", "粉色", "橙色", "自定义色"];
 
 pub struct Doc {
     pub id: String,
@@ -43,6 +52,7 @@ pub struct Doc {
     pub mtime: Option<SystemTime>,
     /// A browser preview exists and should follow edits.
     pub preview: bool,
+    pub marks: Vec<HighlightMark>,
 }
 
 impl Doc {
@@ -71,6 +81,7 @@ impl Doc {
             title,
             mtime: None,
             preview: false,
+            marks: t.marks.clone(),
         }
     }
 
@@ -86,6 +97,7 @@ impl Doc {
             anchor: self.anchor,
             first_line: self.first_line,
             modified: self.modified,
+            marks: self.marks.clone(),
         }
     }
 
@@ -128,6 +140,7 @@ pub struct App {
     pub prev_caret_line: usize,
     pub prev_caret_pos: usize,
     pub prev_anchor: usize,
+    pub has_smart_highlight: bool,
     pub cached_regex: Option<(crate::search::Query, regex::bytes::Regex)>,
     pub drafts_menu_ids: Vec<String>,
     pub trash_menu_ids: Vec<String>,
@@ -234,6 +247,12 @@ impl App {
 
         s.call(sci::SCI_INDICSETSTYLE, sci::INDIC_MD_STRIKE, sci::INDIC_STRIKE as isize);
         s.call(sci::SCI_INDICSETFORE, sci::INDIC_MD_STRIKE, rgb(0x8c, 0x95, 0x9f));
+        s.call(sci::SCI_INDICSETSTYLE, sci::INDIC_SMART_MATCH, sci::INDIC_ROUNDBOX as isize);
+        s.call(sci::SCI_INDICSETFORE, sci::INDIC_SMART_MATCH, rgb(0x60, 0xa5, 0xfa));
+        s.call(sci::SCI_INDICSETALPHA, sci::INDIC_SMART_MATCH, 50);
+        s.call(sci::SCI_INDICSETOUTLINEALPHA, sci::INDIC_SMART_MATCH, 120);
+        s.call(sci::SCI_INDICSETUNDER, sci::INDIC_SMART_MATCH, 1);
+        self.configure_highlight_indicators();
 
         s.set_font(sci::STYLE_LINENUMBER, "Consolas", 10);
         s.call(sci::SCI_STYLESETFORE, sci::STYLE_LINENUMBER, rgb(0x8c, 0x95, 0x9f));
@@ -251,6 +270,23 @@ impl App {
         s.call(sci::SCI_SETADDITIONALSELECTIONTYPING, 1, 0);
         s.call(sci::SCI_SETWRAPINDENTMODE, 1, 0);
         self.apply_view_settings();
+    }
+
+    pub fn configure_highlight_indicators(&self) {
+        let s = &self.sci;
+        for slot in 0..sci::MARK_SLOT_COUNT {
+            let indic = sci::INDIC_MARK_BASE + slot;
+            let color = if slot < MARK_COLORS.len() {
+                MARK_COLORS[slot]
+            } else {
+                self.session.custom_mark_color as isize
+            };
+            s.call(sci::SCI_INDICSETSTYLE, indic, sci::INDIC_STRAIGHTBOX as isize);
+            s.call(sci::SCI_INDICSETFORE, indic, color);
+            s.call(sci::SCI_INDICSETALPHA, indic, 115);
+            s.call(sci::SCI_INDICSETOUTLINEALPHA, indic, 165);
+            s.call(sci::SCI_INDICSETUNDER, indic, 1);
+        }
     }
 
     pub fn apply_view_settings(&self) {
@@ -327,9 +363,9 @@ impl App {
     }
 
     fn fill_document(&mut self, idx: usize) -> Result<(), String> {
-        let (path, id, restore, old_eol) = {
+        let (path, id, restore, old_eol, marks) = {
             let d = &self.docs[idx];
-            (d.path.clone(), d.id.clone(), d.restore_backup, d.eol)
+            (d.path.clone(), d.id.clone(), d.restore_backup, d.eol, d.marks.clone())
         };
         let mut err = Ok(());
         let mut disk_missing = false;
@@ -377,16 +413,21 @@ impl App {
                 }
             }
         }
+        self.apply_marks_to_sci(&marks);
         err
     }
 
     pub fn capture_view(&mut self) {
         let cur = self.sci.call(sci::SCI_GETDOCPOINTER, 0, 0);
+        let marks = self.docs.get(self.active).filter(|d| d.sci_doc != 0 && d.sci_doc == cur).map(|_| self.read_marks_from_sci());
         if let Some(d) = self.docs.get_mut(self.active) {
             if d.sci_doc != 0 && d.sci_doc == cur {
                 d.caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
                 d.anchor = self.sci.call(sci::SCI_GETANCHOR, 0, 0) as usize;
                 d.first_line = self.sci.call(sci::SCI_GETFIRSTVISIBLELINE, 0, 0) as usize;
+                if let Some(m) = marks {
+                    d.marks = m;
+                }
             }
         }
     }
@@ -422,6 +463,7 @@ impl App {
         self.prev_anchor = self.sci.call(sci::SCI_GETANCHOR, 0, 0) as usize;
         self.sync_md_view();
         self.apply_syntax_view();
+        self.update_smart_highlight();
         self.restyle();
         self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, first_line, 0);
         self.update_line_number_margin();
@@ -702,7 +744,11 @@ impl App {
     /// Write the active document to the data folder if it changed.
     pub fn persist_active(&mut self) {
         let cur = self.sci.call(sci::SCI_GETDOCPOINTER, 0, 0);
+        let current_marks = self.docs.get(self.active).filter(|d| d.sci_doc != 0 && d.sci_doc == cur).map(|_| self.read_marks_from_sci());
         let Some(d) = self.docs.get_mut(self.active) else { return };
+        if let Some(m) = current_marks {
+            d.marks = m;
+        }
         if !d.dirty || d.sci_doc == 0 || cur != d.sci_doc {
             return;
         }
@@ -907,8 +953,11 @@ impl App {
         self.prev_caret_line = cur_line;
         self.prev_caret_pos = caret;
         self.prev_anchor = anchor;
-        if !self.loading && caret != prev_pos {
-            self.update_brace_highlight();
+        if !self.loading && (caret != prev_pos || anchor != prev_anchor) {
+            if caret != prev_pos {
+                self.update_brace_highlight();
+            }
+            self.update_smart_highlight();
         }
         if self.loading || !self.is_wysiwyg_active() {
             return;
@@ -969,6 +1018,7 @@ impl App {
         self.session.wysiwyg = !self.session.wysiwyg;
         self.sync_md_view();
         self.apply_syntax_view();
+        self.update_smart_highlight();
         self.restyle();
         self.refresh_chrome();
         self.save_session();
@@ -1026,6 +1076,7 @@ impl App {
         self.sci.set_sel(caret.min(len), caret.min(len));
         self.sync_md_view();
         self.apply_syntax_view();
+        self.update_smart_highlight();
         self.restyle();
         self.sci.call(sci::SCI_SETFIRSTVISIBLELINE, first_line, 0);
         self.persist_active();
@@ -1049,6 +1100,270 @@ impl App {
     pub fn set_status(&mut self, msg: &str) {
         self.ui.status_msg = msg.to_string();
         self.ui.invalidate_chrome(self.hwnd);
+    }
+
+    // ----- selection highlights & smart match ---------------------------------
+
+    fn read_marks_from_sci(&self) -> Vec<HighlightMark> {
+        let len = self.sci.len();
+        let mut out = Vec::new();
+        if len == 0 {
+            return out;
+        }
+        for slot in 0..sci::MARK_SLOT_COUNT {
+            let indic = sci::INDIC_MARK_BASE + slot;
+            let mut pos = 0usize;
+            while pos < len {
+                let active = self.sci.call(sci::SCI_INDICATORVALUEAT, indic, pos as isize) != 0;
+                let end = (self.sci.call(sci::SCI_INDICATOREND, indic, pos as isize).max(0) as usize).min(len);
+                if active && end > pos {
+                    out.push(HighlightMark { start: pos, end, slot: slot as u8 });
+                }
+                if end <= pos {
+                    break;
+                }
+                pos = end;
+            }
+        }
+        out.sort_by_key(|m| (m.start, m.end, m.slot));
+        out
+    }
+
+    fn apply_marks_to_sci(&self, marks: &[HighlightMark]) {
+        let len = self.sci.len();
+        for slot in 0..sci::MARK_SLOT_COUNT {
+            self.sci.call(sci::SCI_SETINDICATORCURRENT, sci::INDIC_MARK_BASE + slot, 0);
+            if len > 0 {
+                self.sci.call(sci::SCI_INDICATORCLEARRANGE, 0, len as isize);
+            }
+        }
+        if len == 0 {
+            return;
+        }
+        for m in marks {
+            if (m.slot as usize) < sci::MARK_SLOT_COUNT {
+                let s = self.sci.clamp_pos(m.start.min(len));
+                let e = self.sci.clamp_pos(m.end.min(len));
+                if e > s {
+                    self.sci.call(sci::SCI_SETINDICATORCURRENT, sci::INDIC_MARK_BASE + m.slot as usize, 0);
+                    self.sci.call(sci::SCI_INDICATORFILLRANGE, s, (e - s) as isize);
+                }
+            }
+        }
+    }
+
+    fn sync_active_marks(&mut self) {
+        let marks = self.read_marks_from_sci();
+        if let Some(d) = self.docs.get_mut(self.active) {
+            d.marks = marks;
+        }
+    }
+
+    fn clear_mark_range(&self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
+        for slot in 0..sci::MARK_SLOT_COUNT {
+            self.sci.call(sci::SCI_SETINDICATORCURRENT, sci::INDIC_MARK_BASE + slot, 0);
+            self.sci.call(sci::SCI_INDICATORCLEARRANGE, start, (end - start) as isize);
+        }
+    }
+
+    pub fn set_custom_mark_color(&mut self, bgr: u32) {
+        self.session.custom_mark_color = bgr;
+        self.sci.call(sci::SCI_INDICSETFORE, sci::INDIC_MARK_BASE + 5, bgr as isize);
+        unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+        self.save_session();
+    }
+
+    pub fn highlight_selection(&mut self, slot: usize, all_occurrences: bool) {
+        if slot >= sci::MARK_SLOT_COUNT {
+            return;
+        }
+        let n = self.sci.call(sci::SCI_GETSELECTIONS, 0, 0).max(1) as usize;
+        let mut ranges: Vec<(usize, usize)> = (0..n)
+            .map(|i| {
+                (
+                    self.sci.call(sci::SCI_GETSELECTIONNSTART, i, 0).max(0) as usize,
+                    self.sci.call(sci::SCI_GETSELECTIONNEND, i, 0).max(0) as usize,
+                )
+            })
+            .filter(|(s, e)| e > s)
+            .collect();
+        if ranges.is_empty() {
+            self.set_status("请先选中要高亮的文字");
+            return;
+        }
+
+        let target_indic = sci::INDIC_MARK_BASE + slot;
+        if all_occurrences {
+            let (a, b) = self.sci.selection();
+            let (sa, sb) = if b > a { (a, b) } else { ranges[0] };
+            let len = self.sci.len();
+            if sb - sa <= 4096 && len <= 16 << 20 {
+                let needle = self.sci.range(sa, sb).to_vec();
+                let matches = find_all_occurrences(self.sci.range(0, len), &needle, 10_000);
+                if !matches.is_empty() {
+                    ranges = matches;
+                }
+            }
+        }
+
+        let count = ranges.len();
+        for (s, e) in ranges {
+            self.clear_mark_range(s, e);
+            self.sci.call(sci::SCI_SETINDICATORCURRENT, target_indic, 0);
+            self.sci.call(sci::SCI_INDICATORFILLRANGE, s, (e - s) as isize);
+        }
+        self.sync_active_marks();
+        self.save_session();
+        unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+        let name = MARK_NAMES[slot];
+        if all_occurrences {
+            self.set_status(&format!("已用{name}高亮全部 {count} 处匹配"));
+        } else {
+            self.set_status(&format!("已用{name}高亮选中文字"));
+        }
+    }
+
+    pub fn clear_selection_highlights(&mut self) {
+        let n = self.sci.call(sci::SCI_GETSELECTIONS, 0, 0).max(1) as usize;
+        let ranges: Vec<(usize, usize)> = (0..n)
+            .map(|i| {
+                (
+                    self.sci.call(sci::SCI_GETSELECTIONNSTART, i, 0).max(0) as usize,
+                    self.sci.call(sci::SCI_GETSELECTIONNEND, i, 0).max(0) as usize,
+                )
+            })
+            .filter(|(s, e)| e > s)
+            .collect();
+
+        let mut cleared = 0usize;
+        if !ranges.is_empty() {
+            for (s, e) in ranges {
+                self.clear_mark_range(s, e);
+                cleared += 1;
+            }
+        } else {
+            let len = self.sci.len();
+            let caret = self.sci.call(sci::SCI_GETCURRENTPOS, 0, 0) as usize;
+            let probe = if caret < len { Some(caret) } else { None };
+            let prev = caret.checked_sub(1);
+            for p in [probe, prev].into_iter().flatten() {
+                for slot in 0..sci::MARK_SLOT_COUNT {
+                    let indic = sci::INDIC_MARK_BASE + slot;
+                    if self.sci.call(sci::SCI_INDICATORVALUEAT, indic, p as isize) != 0 {
+                        let s = self.sci.call(sci::SCI_INDICATORSTART, indic, p as isize).max(0) as usize;
+                        let e = self.sci.call(sci::SCI_INDICATOREND, indic, p as isize).max(0) as usize;
+                        if e > s {
+                            self.sci.call(sci::SCI_SETINDICATORCURRENT, indic, 0);
+                            self.sci.call(sci::SCI_INDICATORCLEARRANGE, s, (e - s) as isize);
+                            cleared += 1;
+                        }
+                    }
+                }
+                if cleared > 0 {
+                    break;
+                }
+            }
+        }
+        self.sync_active_marks();
+        self.save_session();
+        unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+        if cleared > 0 {
+            self.set_status("已清除选中区域高亮");
+        } else {
+            self.set_status("选中区域或光标处没有文字高亮");
+        }
+    }
+
+    pub fn clear_all_highlights(&mut self) {
+        let len = self.sci.len();
+        self.clear_mark_range(0, len);
+        if let Some(d) = self.docs.get_mut(self.active) {
+            d.marks.clear();
+        }
+        self.save_session();
+        unsafe { InvalidateRect(self.sci.hwnd, std::ptr::null(), 0) };
+        self.set_status("已清除全部文字高亮");
+    }
+
+    pub fn update_smart_highlight(&mut self) {
+        let len = self.sci.len();
+        if self.has_smart_highlight {
+            self.sci.call(sci::SCI_SETINDICATORCURRENT, sci::INDIC_SMART_MATCH, 0);
+            if len > 0 {
+                self.sci.call(sci::SCI_INDICATORCLEARRANGE, 0, len as isize);
+            }
+            self.has_smart_highlight = false;
+        }
+        if len == 0 || len > (4 << 20) || self.sci.call(sci::SCI_GETSELECTIONS, 0, 0) > 1 {
+            return;
+        }
+        let (a, b) = self.sci.selection();
+        if b <= a || b - a > 256 {
+            return;
+        }
+        let needle = self.sci.range(a, b).to_vec();
+        if needle.iter().any(|c| matches!(*c, b'\r' | b'\n')) || needle.iter().all(|c| c.is_ascii_whitespace()) {
+            return;
+        }
+        let matches = find_all_occurrences(self.sci.range(0, len), &needle, 2000);
+        if matches.len() <= 1 {
+            return;
+        }
+        self.sci.call(sci::SCI_SETINDICATORCURRENT, sci::INDIC_SMART_MATCH, 0);
+        for (s, e) in matches {
+            if s != a || e != b {
+                self.sci.call(sci::SCI_INDICATORFILLRANGE, s, (e - s) as isize);
+                self.has_smart_highlight = true;
+            }
+        }
+    }
+}
+
+pub fn find_all_occurrences(haystack: &[u8], needle: &[u8], max_matches: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() || haystack.len() < needle.len() || max_matches == 0 {
+        return out;
+    }
+    let mut i = 0;
+    let first = needle[0];
+    while i + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[i..haystack.len() - needle.len() + 1].iter().position(|b| *b == first) else {
+            break;
+        };
+        let pos = i + rel;
+        if &haystack[pos..pos + needle.len()] == needle {
+            out.push((pos, pos + needle.len()));
+            if out.len() >= max_matches {
+                break;
+            }
+            i = pos + needle.len();
+        } else {
+            i = pos + 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_all_occurrences;
+
+    #[test]
+    fn finds_non_overlapping_utf8_matches_with_cap() {
+        let text = "测试 abc 测试 abc 测试".as_bytes();
+        let needle = "测试".as_bytes();
+        let all = find_all_occurrences(text, needle, 10);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], (0, needle.len()));
+
+        let non_overlap = find_all_occurrences(b"aaaa", b"aa", 10);
+        assert_eq!(non_overlap, vec![(0, 2), (2, 4)]);
+
+        let capped = find_all_occurrences(b"x x x x", b"x", 2);
+        assert_eq!(capped, vec![(0, 1), (2, 3)]);
     }
 }
 

@@ -88,6 +88,43 @@ pub fn safe_file_name(s: &str) -> String {
 
 thread_local! {
     static PROMPT: RefCell<(Option<String>, bool)> = const { RefCell::new((None, false)) };
+    static CUST_COLORS: RefCell<[u32; 16]> = const {
+        RefCell::new([
+            0x0047_E0FD, // Yellow
+            0x00AC_EF86, // Green
+            0x00FD_C593, // Blue
+            0x00D4_A8F9, // Pink
+            0x0074_BAFD, // Orange
+            0x00FE_B4D8, // Light purple
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+            0x00FF_FFFF,
+        ])
+    };
+}
+
+pub fn choose_color(owner: HWND, initial_bgr: u32) -> Option<u32> {
+    CUST_COLORS.with(|cust| {
+        let mut custom = cust.borrow_mut();
+        let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+        cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        cc.hwndOwner = owner;
+        cc.rgbResult = initial_bgr;
+        cc.lpCustColors = custom.as_mut_ptr();
+        cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+        if unsafe { ChooseColorW(&mut cc) } != 0 {
+            Some(cc.rgbResult)
+        } else {
+            None
+        }
+    })
 }
 
 const ID_PROMPT_EDIT: i32 = 100;

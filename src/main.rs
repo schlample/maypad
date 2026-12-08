@@ -241,6 +241,7 @@ unsafe fn run(store: store::Store, args: Vec<PathBuf>) {
         prev_caret_line: 0,
         prev_caret_pos: 0,
         prev_anchor: 0,
+        has_smart_highlight: false,
         cached_regex: None,
         drafts_menu_ids: Vec::new(),
         trash_menu_ids: Vec::new(),

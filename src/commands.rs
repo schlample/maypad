@@ -74,6 +74,20 @@ pub const CMD_SYN_LOG: u32 = 188;
 pub const CMD_JSON_FORMAT: u32 = 190;
 pub const CMD_JSON_MINIFY: u32 = 191;
 pub const CMD_JSON_VALIDATE: u32 = 192;
+pub const CMD_MARK_1: u32 = 200;
+pub const CMD_MARK_2: u32 = 201;
+pub const CMD_MARK_3: u32 = 202;
+pub const CMD_MARK_4: u32 = 203;
+pub const CMD_MARK_5: u32 = 204;
+pub const CMD_MARK_CUSTOM: u32 = 205;
+pub const CMD_MARK_ALL_1: u32 = 210;
+pub const CMD_MARK_ALL_2: u32 = 211;
+pub const CMD_MARK_ALL_3: u32 = 212;
+pub const CMD_MARK_ALL_4: u32 = 213;
+pub const CMD_MARK_ALL_5: u32 = 214;
+pub const CMD_MARK_ALL_CUSTOM: u32 = 215;
+pub const CMD_MARK_CLEAR_SEL: u32 = 220;
+pub const CMD_MARK_CLEAR_ALL: u32 = 221;
 const CMD_DRAFT_BASE: u32 = 1000;
 const CMD_RECENT_BASE: u32 = 2000;
 const CMD_TRASH_BASE: u32 = 3000;
@@ -140,6 +154,24 @@ pub fn build_menu() -> Menus {
         sep(edit);
         item(edit, CMD_GOTO, "跳转到行…\tCtrl+G");
         sep(edit);
+        let mark_menu = sub(edit, "文字高亮");
+        item(mark_menu, CMD_MARK_1, "黄色高亮\tAlt+1");
+        item(mark_menu, CMD_MARK_2, "绿色高亮\tAlt+2");
+        item(mark_menu, CMD_MARK_3, "蓝色高亮\tAlt+3");
+        item(mark_menu, CMD_MARK_4, "粉色高亮\tAlt+4");
+        item(mark_menu, CMD_MARK_5, "橙色高亮\tAlt+5");
+        item(mark_menu, CMD_MARK_CUSTOM, "自定义颜色高亮…");
+        sep(mark_menu);
+        let mark_all_menu = sub(mark_menu, "高亮全文相同项");
+        item(mark_all_menu, CMD_MARK_ALL_1, "黄色");
+        item(mark_all_menu, CMD_MARK_ALL_2, "绿色");
+        item(mark_all_menu, CMD_MARK_ALL_3, "蓝色");
+        item(mark_all_menu, CMD_MARK_ALL_4, "粉色");
+        item(mark_all_menu, CMD_MARK_ALL_5, "橙色");
+        item(mark_all_menu, CMD_MARK_ALL_CUSTOM, "自定义颜色…");
+        sep(mark_menu);
+        item(mark_menu, CMD_MARK_CLEAR_SEL, "清除选中高亮\tAlt+0");
+        item(mark_menu, CMD_MARK_CLEAR_ALL, "清除全部高亮\tCtrl+Alt+0");
         let json_tools = sub(edit, "JSON 工具");
         item(json_tools, CMD_JSON_FORMAT, "格式化 JSON\tCtrl+Shift+J");
         item(json_tools, CMD_JSON_MINIFY, "压缩 JSON");
@@ -194,6 +226,7 @@ pub fn build_accelerators() -> HACCEL {
     const C: u8 = FCONTROL | FVIRTKEY;
     const CS: u8 = FCONTROL | FSHIFT | FVIRTKEY;
     const A: u8 = FALT | FVIRTKEY;
+    const CA: u8 = FCONTROL | FALT | FVIRTKEY;
     const S: u8 = FSHIFT | FVIRTKEY;
     const V: u8 = FVIRTKEY;
     let k = |c: char| c as u16;
@@ -232,6 +265,13 @@ pub fn build_accelerators() -> HACCEL {
         (C, VK_NUMPAD0, CMD_ZOOM_RESET),
         (CS, k('M'), CMD_MARKDOWN),
         (CS, k('J'), CMD_JSON_FORMAT),
+        (A, k('1'), CMD_MARK_1),
+        (A, k('2'), CMD_MARK_2),
+        (A, k('3'), CMD_MARK_3),
+        (A, k('4'), CMD_MARK_4),
+        (A, k('5'), CMD_MARK_5),
+        (A, k('0'), CMD_MARK_CLEAR_SEL),
+        (CA, k('0'), CMD_MARK_CLEAR_ALL),
         (C, VK_OEM_2, CMD_WYSIWYG),
         (V, VK_F12, CMD_PREVIEW),
     ];
@@ -376,6 +416,20 @@ impl App {
             CMD_JSON_FORMAT => self.json_transform(true),
             CMD_JSON_MINIFY => self.json_transform(false),
             CMD_JSON_VALIDATE => self.json_validate(),
+            CMD_MARK_1..=CMD_MARK_5 => self.highlight_selection((id - CMD_MARK_1) as usize, false),
+            CMD_MARK_ALL_1..=CMD_MARK_ALL_5 => self.highlight_selection((id - CMD_MARK_ALL_1) as usize, true),
+            CMD_MARK_CUSTOM | CMD_MARK_ALL_CUSTOM => {
+                if let Some(color) = dialogs::choose_color(self.hwnd, self.session.custom_mark_color) {
+                    self.set_custom_mark_color(color);
+                    if !self.sci.selection_empty() {
+                        self.highlight_selection(5, id == CMD_MARK_ALL_CUSTOM);
+                    } else {
+                        self.set_status("已更新自定义高亮颜色");
+                    }
+                }
+            }
+            CMD_MARK_CLEAR_SEL => self.clear_selection_highlights(),
+            CMD_MARK_CLEAR_ALL => self.clear_all_highlights(),
             CMD_WYSIWYG => self.toggle_wysiwyg(),
             CMD_PREVIEW => self.open_preview(),
             CMD_ENC_UTF8 => self.set_encoding(Encoding::Utf8),
@@ -507,6 +561,49 @@ impl App {
             if !has_sel {
                 EnableMenuItem(m, CMD_CUT, MF_BYCOMMAND | MF_GRAYED);
                 EnableMenuItem(m, CMD_COPY, MF_BYCOMMAND | MF_GRAYED);
+            }
+            sep(m);
+            let mark_sub = CreatePopupMenu();
+            if !mark_sub.is_null() {
+                item(mark_sub, CMD_MARK_1, "黄色高亮\tAlt+1");
+                item(mark_sub, CMD_MARK_2, "绿色高亮\tAlt+2");
+                item(mark_sub, CMD_MARK_3, "蓝色高亮\tAlt+3");
+                item(mark_sub, CMD_MARK_4, "粉色高亮\tAlt+4");
+                item(mark_sub, CMD_MARK_5, "橙色高亮\tAlt+5");
+                item(mark_sub, CMD_MARK_CUSTOM, "自定义颜色高亮…");
+                sep(mark_sub);
+                let mark_all_sub = CreatePopupMenu();
+                if !mark_all_sub.is_null() {
+                    item(mark_all_sub, CMD_MARK_ALL_1, "黄色");
+                    item(mark_all_sub, CMD_MARK_ALL_2, "绿色");
+                    item(mark_all_sub, CMD_MARK_ALL_3, "蓝色");
+                    item(mark_all_sub, CMD_MARK_ALL_4, "粉色");
+                    item(mark_all_sub, CMD_MARK_ALL_5, "橙色");
+                    item(mark_all_sub, CMD_MARK_ALL_CUSTOM, "自定义颜色…");
+                    let all_lbl = wide("高亮全文相同项");
+                    AppendMenuW(mark_sub, MF_POPUP, mark_all_sub as usize, all_lbl.as_ptr());
+                }
+                sep(mark_sub);
+                item(mark_sub, CMD_MARK_CLEAR_SEL, "清除选中高亮\tAlt+0");
+                item(mark_sub, CMD_MARK_CLEAR_ALL, "清除全部高亮\tCtrl+Alt+0");
+                if !has_sel {
+                    for cid in [
+                        CMD_MARK_1,
+                        CMD_MARK_2,
+                        CMD_MARK_3,
+                        CMD_MARK_4,
+                        CMD_MARK_5,
+                        CMD_MARK_ALL_1,
+                        CMD_MARK_ALL_2,
+                        CMD_MARK_ALL_3,
+                        CMD_MARK_ALL_4,
+                        CMD_MARK_ALL_5,
+                    ] {
+                        EnableMenuItem(mark_sub, cid, MF_BYCOMMAND | MF_GRAYED);
+                    }
+                }
+                let lbl = wide("文字高亮");
+                AppendMenuW(m, MF_POPUP, mark_sub as usize, lbl.as_ptr());
             }
             sep(m);
             item(m, CMD_WYSIWYG, "所见即所得预览\tCtrl+/");

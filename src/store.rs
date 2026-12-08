@@ -19,6 +19,14 @@ use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 pub const CONTENT: &str = "content.md";
+pub const DEFAULT_CUSTOM_MARK_COLOR: u32 = 0x00FE_B4D8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightMark {
+    pub start: usize,
+    pub end: usize,
+    pub slot: u8,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -35,6 +43,8 @@ pub struct TabState {
     pub first_line: usize,
     /// File-backed tab with unsaved edits stored in backup\<id>.txt.
     pub modified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<HighlightMark>,
 }
 
 impl TabState {
@@ -45,6 +55,10 @@ impl TabState {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_custom_mark_color() -> u32 {
+    DEFAULT_CUSTOM_MARK_COLOR
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +74,8 @@ pub struct Session {
     #[serde(default = "default_true")]
     pub wysiwyg: bool,
     pub zoom: i32,
+    #[serde(default = "default_custom_mark_color")]
+    pub custom_mark_color: u32,
     /// left, top, right, bottom in screen coordinates
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
@@ -76,6 +92,7 @@ impl Default for Session {
             line_numbers: false,
             wysiwyg: true,
             zoom: 0,
+            custom_mark_color: DEFAULT_CUSTOM_MARK_COLOR,
             window: None,
             maximized: false,
         }
@@ -341,5 +358,22 @@ mod tests {
         assert_eq!(s.tabs[0].resolved_syntax(), Syntax::Markdown);
         assert_eq!(s.tabs[1].resolved_syntax(), Syntax::Plain);
         assert_eq!(s.tabs[2].resolved_syntax(), Syntax::Json);
+        assert_eq!(s.custom_mark_color, DEFAULT_CUSTOM_MARK_COLOR);
+        assert!(s.tabs[0].marks.is_empty());
+    }
+
+    #[test]
+    fn session_marks_and_custom_color_roundtrip() {
+        let mut s = Session::default();
+        s.custom_mark_color = 0x0011_2233;
+        s.tabs.push(TabState {
+            id: "t1".into(),
+            marks: vec![HighlightMark { start: 2, end: 8, slot: 1 }],
+            ..Default::default()
+        });
+        let raw = serde_json::to_string(&s).unwrap();
+        let back: Session = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.custom_mark_color, 0x0011_2233);
+        assert_eq!(back.tabs[0].marks, vec![HighlightMark { start: 2, end: 8, slot: 1 }]);
     }
 }

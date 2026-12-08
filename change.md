@@ -249,3 +249,50 @@
   - Re-ran `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` cleanly (exit code 0).
   - Updated `dist/MyPad/mypad.exe` (2,179,584 bytes) and `dist/MyPad-0.4.0-x64.zip` (1,584,790 bytes).
   - Checked `git remote -v` (empty output) and `git branch -vv` (`* main 4cdfaed MyPad 0.3.0: ...` with no upstream tracking branch). Confirmed the repository is local-only with no remote URL configured.
+
+
+## 2026-11-26 17:16 Asia/Shanghai - commit and push main to GitHub remote
+
+- Request: Push the repository to `https://github.com/schlample/maypad.git`.
+- Changes & verification:
+  - Committed 21 changed files as `131e7b4` (`MyPad 0.4.0: WYSIWYG Markdown preview and config format highlighting`).
+  - Added remote `origin` (`https://github.com/schlample/maypad.git`) and pushed `main` (`* [new branch] main -> main`), setting up tracking `main -> origin/main`.
+  - Verified `git remote -v` and `git branch -vv` confirm `origin` and `[origin/main]` tracking.
+
+
+## 2026-11-27 11:18 Asia/Shanghai - feasibility analysis for custom background support
+
+- Request: Asked whether MyPad can support custom backgrounds.
+- Response summary: Explained objectively how custom backgrounds behave under MyPad's Win32 + Scintilla architecture: (1) Custom solid background colors & presets (e.g., default white, eye-care green, warm paper, dark theme, plus Windows `ChooseColorW` picker) are natively supported with zero performance cost by updating `SCI_STYLESETBACK`, adapting derived colors (caret line, code blocks, line numbers, `GHOST_MARKER`, `mdview.rs` checkbox/PNG alpha compositing, and `ui.rs` chrome), and persisting in `session.json`. (2) Custom background images are NOT natively supported underneath text by stock `Scintilla.dll` (each `WM_PAINT` paints opaque style backgrounds); the lightweight practical option is a low-opacity post-paint `AlphaBlend` overlay/watermark reusing `src/images.rs` + `src/mdview.rs` (best at ~5%-20% opacity to avoid washing out text), whereas true under-text wallpaper would require patching/rebuilding `Scintilla.dll`. Asked the user which mode they want implemented. Proposal only; no source code modified.
+
+
+## 2026-11-27 13:51 Asia/Shanghai - implement multi-color selection highlighting & smart match
+
+- Request: Add selected text highlighting with color support.
+- Changes:
+  1. Extended `src/sci.rs` with Scintilla indicator inspection/styling constants (`SCI_INDICATORVALUEAT`, `SCI_INDICATORSTART`, `SCI_INDICATOREND`, `SCI_INDICSETUNDER`, `SCI_INDICSETALPHA`, `SCI_INDICSETOUTLINEALPHA`, `INDIC_ROUNDBOX`, `INDIC_STRAIGHTBOX`, `INDIC_SMART_MATCH = 9`, `INDIC_MARK_BASE = 10`, `MARK_SLOT_COUNT = 6`).
+  2. Added native Windows color picker `dialogs::choose_color` (`ChooseColorW`) in `src/dialogs.rs`.
+  3. Added `HighlightMark`, `TabState::marks`, and `Session::custom_mark_color` in `src/store.rs` so highlights and custom colors persist across restarts.
+  4. Implemented indicator configuration (`10..=14` preset Yellow/Green/Blue/Pink/Orange + `15` custom color, `9` smart selection match), `highlight_selection(slot, all_occurrences)`, `clear_selection_highlights()`, `clear_all_highlights()`, `update_smart_highlight()`, and `find_all_occurrences()` in `src/app.rs` & `src/main.rs`.
+  5. Added "编辑 -> 文字高亮" and editor context menu submenus plus shortcuts (`Alt+1..5` highlight selection, `Alt+0` clear selection/caret mark, `Ctrl+Alt+0` clear all, `高亮全文相同项`, and custom color picker) in `src/commands.rs`.
+  6. Added unit tests in `src/app.rs` & `src/store.rs`, plus E2E test `selection_highlights_colors_smart_match_and_persist` in `tests/e2e.rs`.
+- Verification:
+  - `cargo check --all-targets`: 0 warnings.
+  - `cargo test --bins`: 46/46 unit tests passed.
+  - `cargo test --test e2e`: passed `selection_highlights_colors_smart_match_and_persist`, `config_formats_highlight_brace_and_json_format`, and `markdown_wysiwyg_and_line_height` (3/3 run).
+  - Release packaging skipped because `F:\code\mypad\target\release\mypad.exe` is currently locked by external process PID 32396 (started 11:03); left running untouched.
+
+
+## 2026-11-27 14:04 Asia/Shanghai - rebuild release package and restart MyPad
+
+- Request: Package the updated release build and restart MyPad.
+- Changes & verification:
+  - Checked for running `mypad` instances (none active when invoked) and ran `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` cleanly (exit code 0).
+  - Updated `dist/MyPad/mypad.exe` (2,199,552 bytes) and `dist/MyPad-0.4.0-x64.zip` (1,592,822 bytes).
+  - Started `F:\code\mypad\dist\MyPad\mypad.exe` and verified it is running (`PID 22660`, started at `14:04:16`).
+
+
+## 2026-12-08 08:53 Asia/Shanghai - check whether GitHub remote is up to date
+
+- Request: Asked whether the GitHub repository is up to date.
+- Response summary: Verified `origin` (`https://github.com/schlample/maypad.git`) via `git ls-remote`, `git branch -vv`, and `git status -s`. Reported that GitHub is NOT up to date with the local workspace: both `origin/main` and local `HEAD` are at `131e7b4` (`MyPad 0.4.0: WYSIWYG Markdown preview and config format highlighting`), while 8 modified local files (`src/app.rs`, `src/commands.rs`, `src/dialogs.rs`, `src/main.rs`, `src/sci.rs`, `src/store.rs`, `tests/e2e.rs`, and `change.md` — containing the multi-color selection highlight & smart-match feature from 2026-11-27) have not been committed or pushed yet. No Git write operations performed.

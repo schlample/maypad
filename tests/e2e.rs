@@ -535,3 +535,70 @@ fn markdown_wysiwyg_and_line_height() {
     command(main, CMD_WYSIWYG);
     close(&p, main);
 }
+
+#[test]
+#[ignore]
+fn selection_highlights_colors_smart_match_and_persist() {
+    const CMD_MARK_1: usize = 200;
+    const CMD_MARK_3: usize = 202;
+    const CMD_MARK_ALL_2: usize = 211;
+    const CMD_MARK_CLEAR_SEL: usize = 220;
+    const CMD_MARK_CLEAR_ALL: usize = 221;
+    const SCI_SETSEL: u32 = 2160;
+    const SCI_INDICATORVALUEAT: u32 = 2507;
+
+    let data = temp_dir("marks");
+    let p = launch(&data, &[], SW_SHOWMINNOACTIVE as u16);
+    let main = main_window(&p);
+    let ed = editor(main);
+    let sample = "alpha beta alpha gamma alpha";
+    set_text(ed, sample);
+
+    // Select first "alpha" -> smart match (indic 9) should appear on 2nd and 3rd "alpha", not 1st.
+    unsafe { SendMessageW(ed, SCI_SETSEL, 0, 5) };
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 9, 0) }, 0);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 9, 11) }, 0);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 9, 23) }, 0);
+
+    // Collapse selection -> smart match clears.
+    unsafe { SendMessageW(ed, SCI_SETSEL, 0, 0) };
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 9, 11) }, 0);
+
+    // Highlight "beta" (6..10) with Yellow (slot 0 -> indic 10), then switch to Blue (slot 2 -> indic 12).
+    unsafe { SendMessageW(ed, SCI_SETSEL, 6, 10) };
+    command(main, CMD_MARK_1);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 10, 6) }, 0);
+    command(main, CMD_MARK_3);
+    assert_eq!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 10, 6) }, 0);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 12, 6) }, 0);
+    assert_eq!(get_text(ed), sample);
+
+    // Highlight all "alpha" with Green (slot 1 -> indic 11).
+    unsafe { SendMessageW(ed, SCI_SETSEL, 0, 5) };
+    command(main, CMD_MARK_ALL_2);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 11, 0) }, 0);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 11, 11) }, 0);
+    assert_ne!(unsafe { SendMessageW(ed, SCI_INDICATORVALUEAT, 11, 23) }, 0);
+
+    // Restart with same data dir -> marks persist!
+    close(&p, main);
+    let p2 = launch(&data, &[], SW_SHOWMINNOACTIVE as u16);
+    let m2 = main_window(&p2);
+    let e2 = editor(m2);
+    wait_until("restored text", 5000, || get_text(e2) == sample);
+    assert_ne!(unsafe { SendMessageW(e2, SCI_INDICATORVALUEAT, 12, 6) }, 0);
+    assert_ne!(unsafe { SendMessageW(e2, SCI_INDICATORVALUEAT, 11, 23) }, 0);
+
+    // Clear selection highlight on "beta", then clear all remaining highlights.
+    unsafe { SendMessageW(e2, SCI_SETSEL, 6, 10) };
+    command(m2, CMD_MARK_CLEAR_SEL);
+    assert_eq!(unsafe { SendMessageW(e2, SCI_INDICATORVALUEAT, 12, 6) }, 0);
+    assert_ne!(unsafe { SendMessageW(e2, SCI_INDICATORVALUEAT, 11, 0) }, 0);
+
+    command(m2, CMD_MARK_CLEAR_ALL);
+    assert_eq!(unsafe { SendMessageW(e2, SCI_INDICATORVALUEAT, 11, 0) }, 0);
+    assert_eq!(unsafe { SendMessageW(e2, SCI_INDICATORVALUEAT, 11, 23) }, 0);
+    close(&p2, m2);
+}
